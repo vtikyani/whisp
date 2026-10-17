@@ -11,6 +11,13 @@
 - ``faulthandler`` writing native crashes (access violations and the like)
   and hang dumps to ``logs/crash.log``.
 
+Helper processes (the speech helper, ``core/asr/helper.py``) call
+``setup_helper_logging`` instead. It never imports Qt and opens no log file
+of its own: every record goes to one handler the helper supplies, which
+passes it to the app process to write. It installs the same three hooks, and
+native crashes are appended to the app's ``crash.log``. A helper never rotates
+that file: the app process has it open, so Windows won't let it be renamed.
+
 Never log transcript text, selections, clipboard contents or window titles.
 Log lengths and counts instead.
 """
@@ -51,7 +58,7 @@ _crash_log = logging.getLogger("whisp.crash")
 
 @dataclass
 class _Installed:
-    """What ``setup_logging`` changed, so ``shutdown_logging`` can put it back."""
+    """What ``setup_logging`` or ``setup_helper_logging`` changed, so ``shutdown_logging`` can put it back."""
 
     handlers: list[logging.Handler]
     root_level: int
@@ -60,6 +67,9 @@ class _Installed:
     threading_excepthook: Callable[[threading.ExceptHookArgs], Any]
     unraisablehook: Callable[[Any], Any]
     faulthandler_was_enabled: bool
+    logs_dir: Path | None = None
+    set_aside: list[logging.Handler] = field(default_factory=list)
+    """Root handlers that were there before ``setup_helper_logging``."""
     qt_handler: Callable[..., None] | None = None
     previous_qt_handler: Any = None
     crash_file: IO[str] | None = field(default=None)
@@ -90,25 +100,7 @@ def setup_logging(logs_dir: Path, *, level: int = logging.INFO) -> Path:
         console.setFormatter(formatter)
         handlers.append(console)
 
-    root = logging.getLogger()
-    installed = _Installed(
-        handlers=handlers,
-        root_level=root.level,
-        logger_levels={name: logging.getLogger(name).level for name in QUIET_LOGGERS},
-        excepthook=sys.excepthook,
-        threading_excepthook=threading.excepthook,
-        unraisablehook=sys.unraisablehook,
-        faulthandler_was_enabled=faulthandler.is_enabled(),
-    )
-    for handler in handlers:
-        root.addHandler(handler)
-    root.setLevel(level)
-    for name in QUIET_LOGGERS:
-        logging.getLogger(name).setLevel(logging.WARNING)
-    logging.captureWarnings(True)
-    sys.excepthook = _excepthook
-    threading.excepthook = _threading_excepthook
-    sys.unraisablehook = _unraisablehook
+    installed = _install(handlers, level, logs_dir)
     _installed = installed
     _install_qt_handler(installed)
     installed.crash_file = _enable_faulthandler(logs_dir / CRASH_FILE)
@@ -116,8 +108,36 @@ def setup_logging(logs_dir: Path, *, level: int = logging.INFO) -> Path:
     return log_path
 
 
+def setup_helper_logging(handler: logging.Handler, *, role: str, logs_dir: Path | None, level: int) -> None:
+    """Configure logging in a helper process. Never imports Qt. ``shutdown_logging`` undoes it.
+
+    ``handler`` becomes the root logger's only handler (it passes records to the app process; any handler
+    already there is set aside). The same three hooks as ``setup_logging`` are installed and the same
+    libraries quietened. With ``logs_dir`` (the app's), native crashes are appended to its ``crash.log``
+    under a header naming ``role`` (e.g. "speech helper"); the file is never rotated here. Calling it again
+    replaces the previous setup.
+    """
+    global _installed
+    shutdown_logging()
+    root = logging.getLogger()
+    set_aside = list(root.handlers)
+    for other in set_aside:
+        root.removeHandler(other)
+    installed = _install([handler], level, logs_dir)
+    installed.set_aside = set_aside
+    _installed = installed
+    if logs_dir is not None:
+        installed.crash_file = _enable_faulthandler(logs_dir / CRASH_FILE, role=role)
+
+
+def active_logs_dir() -> Path | None:
+    """The logs folder that logging was set up with, or None (not set up, or a helper with no crash file)."""
+    installed = _installed
+    return installed.logs_dir if installed is not None else None
+
+
 def shutdown_logging() -> None:
-    """Flush and close the log files and restore the hooks ``setup_logging`` replaced."""
+    """Flush and close the log files and restore the hooks and handlers the setup replaced."""
     global _installed
     installed = _installed
     if installed is None:
@@ -145,6 +165,8 @@ def shutdown_logging() -> None:
     for handler in installed.handlers:
         root.removeHandler(handler)
         handler.close()
+    for handler in installed.set_aside:
+        root.addHandler(handler)
     root.setLevel(installed.root_level)
     for name, level in installed.logger_levels.items():
         logging.getLogger(name).setLevel(level)
@@ -181,6 +203,34 @@ def windows_version() -> str:
 
 
 # -- hooks -------------------------------------------------------------------------------
+
+
+def _install(handlers: list[logging.Handler], level: int, logs_dir: Path | None) -> _Installed:
+    """Give the root logger ``handlers`` and ``level``, quieten noisy libraries and install the Python hooks.
+
+    Returns what was replaced, for ``shutdown_logging``.
+    """
+    root = logging.getLogger()
+    installed = _Installed(
+        handlers=handlers,
+        root_level=root.level,
+        logger_levels={name: logging.getLogger(name).level for name in QUIET_LOGGERS},
+        excepthook=sys.excepthook,
+        threading_excepthook=threading.excepthook,
+        unraisablehook=sys.unraisablehook,
+        faulthandler_was_enabled=faulthandler.is_enabled(),
+        logs_dir=logs_dir,
+    )
+    for handler in handlers:
+        root.addHandler(handler)
+    root.setLevel(level)
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    logging.captureWarnings(True)
+    sys.excepthook = _excepthook
+    threading.excepthook = _threading_excepthook
+    sys.unraisablehook = _unraisablehook
+    return installed
 
 
 def _excepthook(exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None) -> None:
@@ -241,16 +291,21 @@ def _install_qt_handler(installed: _Installed) -> None:
     installed.previous_qt_handler = qInstallMessageHandler(handler)
 
 
-def _enable_faulthandler(path: Path) -> IO[str] | None:
+def _enable_faulthandler(path: Path, *, role: str | None = None) -> IO[str] | None:
+    """Record native crashes in ``path``. The app process rotates a large file first; a helper process (``role``
+    names it) only appends, because the app process has the file open and Windows won't let it be renamed."""
     try:
-        if path.exists() and path.stat().st_size > CRASH_MAX_BYTES:
+        if role is None and path.exists() and path.stat().st_size > CRASH_MAX_BYTES:
             os.replace(path, path.with_name(f"{path.name}.1"))
         # Stays open for the life of the process: faulthandler writes to it from a crash handler.
         crash_file = open(path, "a", encoding="utf-8")  # noqa: SIM115
     except OSError as exc:
         log.warning("Couldn't open %s (%s); native crashes won't be recorded", display_path(path), display_path(exc))
         return None
-    crash_file.write(f"--- Whisp {__version__} started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}) ---\n")
+    started = f"{role} started" if role else "started"
+    crash_file.write(
+        f"--- Whisp {__version__} {started} {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}) ---\n"
+    )
     crash_file.flush()
     faulthandler.enable(file=crash_file, all_threads=True)
     return crash_file

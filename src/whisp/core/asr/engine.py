@@ -123,6 +123,13 @@ class EngineError(Exception):
     """The model couldn't be loaded. ``str(error)`` is a short message for the user."""
 
 
+class EngineLost(EngineError):
+    """The engine stopped for good (its process ended) and can't be used again; a new one can be loaded.
+
+    ``str(error)`` is a short message for the user.
+    """
+
+
 @dataclass(frozen=True)
 class EngineSpec:
     """What to load."""

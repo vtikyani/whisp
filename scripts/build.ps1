@@ -10,7 +10,8 @@
     installed globally. Needs uv: https://docs.astral.sh/uv/
 
     The app is built into dist\Whisp\ (start dist\Whisp\Whisp.exe). The script
-    then checks that Whisp.exe starts and reports the right version.
+    then checks that Whisp.exe starts, reports the right version and can start
+    its speech helper process.
 
     With -Installer, Inno Setup 6 then packs the app into
     dist\Whisp-Setup-<version>.exe. Inno Setup is not part of the Python
@@ -164,6 +165,22 @@ finally {
 $reported = (& $appExe --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $reported -ne "Whisp $version") {
     throw "dist\Whisp\Whisp.exe --version printed '$reported' (exit code $LASTEXITCODE); expected 'Whisp $version'."
+}
+
+# Smoke test: the frozen app can start its speech helper process (--diagnostics checks the GPU in one).
+# A throwaway WHISP_HOME keeps this PC's settings, models and GPU runtime out of the check.
+$smokeHome = Join-Path ([System.IO.Path]::GetTempPath()) ("whisp-build-smoke-" + [guid]::NewGuid().ToString('N'))
+$savedHome = $env:WHISP_HOME
+try {
+    $env:WHISP_HOME = $smokeHome
+    $diagnostics = (& $appExe --diagnostics | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $diagnostics -notmatch 'Speech helper started in \d+ ms') {
+        throw "dist\Whisp\Whisp.exe --diagnostics didn't start the speech helper (exit code $LASTEXITCODE):`n$diagnostics"
+    }
+}
+finally {
+    $env:WHISP_HOME = $savedHome
+    Remove-Item -LiteralPath $smokeHome -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "App: $appDir ($(Format-Size (Get-FolderSize $appDir)))" -ForegroundColor Green
 

@@ -352,7 +352,9 @@ def detect_gpu() -> GpuInfo:
     """What the GPU can do for speech recognition. Cached after the first call; any thread.
 
     The first call may take a second or two: it loads the CUDA libraries and runs
-    a tiny model on the GPU to prove it works.
+    a tiny model on the GPU to prove it works. CUDA then stays in the process until
+    it ends, so Whisp calls this only in its speech helper process (``helper.py``);
+    the app process uses ``precheck`` and asks the helper for the rest.
     """
     with _detect_lock:
         global _cached
@@ -369,6 +371,17 @@ def refresh_gpu() -> GpuInfo:
         _cached = None
     hardware.refresh()
     return detect_gpu()
+
+
+def precheck() -> GpuInfo | None:
+    """``detect_gpu``'s answer when it's clear without CUDA; None when only a real CUDA check can tell.
+
+    Answers when there's no NVIDIA card, its driver doesn't respond or is too old, or
+    there's no GPU runtime to load. Loads no NVIDIA runtime library, so the app process
+    may call it. Any thread; not cached (``hardware.detect`` is).
+    """
+    answer = _precheck(hardware.detect())
+    return answer if isinstance(answer, GpuInfo) else None
 
 
 def prepare_cuda() -> bool:
@@ -476,7 +489,7 @@ def install_cuda_runtime(
             shutil.rmtree(target)
         os.replace(staging, target)
     except OSError as exc:
-        # A previous pack's DLLs are loaded in this process (Windows keeps them locked).
+        # Something still has the previous pack's DLLs loaded (Windows keeps them locked).
         log.warning("Couldn't replace the GPU runtime folder: %s", exc)
         raise DownloadError(MSG_RUNTIME_LOCKED) from exc
     log.info("GPU runtime pack installed in %s", target)
@@ -491,8 +504,8 @@ _dll_directories: list[Any] = []
 """Handles from ``os.add_dll_directory``; kept so the directories stay registered."""
 
 
-def _detect() -> GpuInfo:
-    hw = hardware.detect()
+def _precheck(hw: hardware.Hardware) -> GpuInfo | hardware.NvidiaInfo:
+    """The answer when it's clear without CUDA, else the NVIDIA card a CUDA check has to run on."""
     nvidia = hw.nvidia
     if nvidia is None:
         adapter = next((gpu for gpu in hw.gpus if gpu.vendor == "nvidia"), None)
@@ -506,6 +519,14 @@ def _detect() -> GpuInfo:
     if _library_source() is None:
         size = runtime_download_size()
         return GpuInfo(True, name, vram, False, MSG_NEEDS_RUNTIME.format(size=format_size(size)), size)
+    return nvidia
+
+
+def _detect() -> GpuInfo:
+    answer = _precheck(hardware.detect())
+    if isinstance(answer, GpuInfo):
+        return answer
+    name, vram = answer.name, answer.vram_total_mb
     if not prepare_cuda():
         return GpuInfo(True, name, vram, False, MSG_GPU_FAILED)
     problem = _probe_cuda()

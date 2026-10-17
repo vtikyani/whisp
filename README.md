@@ -41,6 +41,8 @@
 
 Whisp uses your NVIDIA graphics card when it can, and your processor otherwise.
 
+To free the model's memory while you're not dictating, set **Keep the model ready** (Settings → Speech model) to a number of minutes instead of **Always**.
+
 **Clean text**
 
 - Removes filler words like "um" and "uh", and stutters like "I I think". (AI polish also cleans up false starts.)
@@ -74,7 +76,7 @@ The window screenshots show sample data.
 
 ## Install
 
-1. Download `Whisp-Setup-<version>.exe` from this project's Releases page.
+1. Download `Whisp-Setup-<version>.exe` from the [latest release](https://github.com/vtikyani/whisp/releases/latest).
 2. Run it. Whisp installs just for you, into `%LOCALAPPDATA%\Programs\Whisp`. No administrator rights needed.
 3. The installer isn't code-signed yet, so Windows SmartScreen may warn you. Choose **More info**, then **Run anyway**.
 4. A short setup opens. Pick your microphone, download a speech model (once), set your shortcut and try it out.

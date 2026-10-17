@@ -357,7 +357,10 @@ function ModelSection() {
             onChange=${(language) => saveSettings({ transcription: { language } })}
           />
         <//>
-        <${Row} label="Keep the model ready" hint="Keeping it in memory means every dictation starts instantly.">
+        <${Row}
+          label="Keep the model ready"
+          hint="Keeping it ready means every dictation starts instantly. Otherwise Whisp frees its memory while you're not dictating, and your first dictation after a break takes a few seconds longer."
+        >
           <${Select}
             label="Keep the model ready"
             value=${t.unload_after_minutes}

@@ -381,9 +381,6 @@ def build_fakes() -> dict[str, Any]:
         def start_microphone(self, device: str | None, on_level: Any) -> FakeStream:
             return FakeStream(device, on_level)
 
-        def detect_gpu(self) -> GpuInfo:
-            return gpu
-
         def model_catalog(self) -> tuple[ModelInfo, ...]:
             return catalog
 
@@ -545,6 +542,9 @@ def build_fakes() -> dict[str, Any]:
         def set_status(self, status: EngineStatus) -> None:
             self.status = status
             self.status_changed.emit(status)
+
+        def gpu_info(self) -> GpuInfo:
+            return gpu
 
         def install_gpu_runtime(self) -> bool:
             self.gpu_runtime_installing = True

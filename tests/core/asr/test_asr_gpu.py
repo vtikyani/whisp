@@ -226,6 +226,49 @@ def test_probe_failure_is_explained(detection) -> None:
     assert not info.cuda_ready and info.detail == gpu.MSG_GPU_FAILED
 
 
+@pytest.fixture
+def precheck(monkeypatch: pytest.MonkeyPatch):
+    """Run gpu.precheck with chosen hardware and library source. It must never touch CUDA."""
+
+    def forbidden() -> None:
+        raise AssertionError("precheck must not load CUDA")
+
+    monkeypatch.setattr(gpu, "prepare_cuda", forbidden)
+    monkeypatch.setattr(gpu, "_probe_cuda", forbidden)
+
+    def run(hw: hardware.Hardware, source: str | None = "site") -> gpu.GpuInfo | None:
+        monkeypatch.setattr(gpu.hardware, "detect", lambda: hw)
+        monkeypatch.setattr(gpu, "_library_source", lambda: source)
+        return gpu.precheck()
+
+    return run
+
+
+def test_precheck_answers_whatever_needs_no_cuda(precheck) -> None:
+    assert precheck(hardware_with(None)) == gpu.GpuInfo(False, None, None, False, gpu.MSG_NO_NVIDIA)
+    no_driver = precheck(hardware_with(None, (hardware.GpuAdapter("nvidia", "NVIDIA GeForce GTX 1060", 6144),)))
+    assert no_driver == gpu.GpuInfo(True, "NVIDIA GeForce GTX 1060", 6144, False, gpu.MSG_DRIVER_BROKEN)
+    old = precheck(hardware_with(hardware.NvidiaInfo("552.44", 552, "NVIDIA GeForce RTX 3060", 12288, 11000)))
+    assert old == gpu.GpuInfo(
+        True, "NVIDIA GeForce RTX 3060", 12288, False, gpu.MSG_DRIVER_OLD.format(minimum=gpu.MIN_DRIVER_MAJOR)
+    )
+    needs_runtime = precheck(hardware_with(NVIDIA), source=None)
+    assert needs_runtime == gpu.GpuInfo(
+        True,
+        "NVIDIA GeForce RTX 4070",
+        12282,
+        False,
+        "GPU acceleration needs a one-time 1.1 GB download.",
+        gpu.runtime_download_size(),
+    )
+
+
+def test_precheck_leaves_a_card_that_could_work_to_the_cuda_check(precheck) -> None:
+    assert precheck(hardware_with(NVIDIA)) is None
+    assert precheck(hardware_with(NVIDIA), source="pack") is None
+    assert precheck(hardware_with(NVIDIA), source=None).runtime_download_size > 0  # not cached: asks every time
+
+
 def test_detection_is_cached_until_refreshed(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
 

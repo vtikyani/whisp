@@ -190,6 +190,9 @@ a = Analysis(
     pathex=[str(ROOT / "src")],
     datas=datas,
     excludes=EXCLUDES,
+    # Runs before PyInstaller's own runtime hooks, so a speech helper launch (Whisp.exe --multiprocessing-fork)
+    # goes straight to the helper without loading Qt. See the hook's docstring.
+    runtime_hooks=[str(PACKAGING / "pyi_rth_whisp_helper.py")],
     noarchive=False,
 )
 

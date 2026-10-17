@@ -2,7 +2,8 @@
 
 One long-lived thread, ``whisp-asr``, owns the loaded model and runs every
 recognition, one at a time. Public methods only queue work and return, so the
-GUI thread never waits (``shutdown`` waits a bounded time).
+GUI thread never waits (``shutdown`` waits a bounded time). ``gpu_info`` is the
+exception: it can take a moment, so it's asked from worker threads.
 
 Work is taken in this order:
 
@@ -28,13 +29,34 @@ job, which has the same effect as reloading without the cost. After
 ``transcription.unload_after_minutes`` without work the model is unloaded
 (0 = never) and loads again with the next job.
 
+The model runs in the speech helper process (``helper.py``), never in Whisp's
+own: CUDA gives its memory back only when its process ends, so unloading the
+model ends the helper, and the RAM and graphics memory really are freed. By
+default the service makes its own ``SpeechHelper`` for loading models and
+checking the GPU, and ends it in ``shutdown``. Tests pass ``engine_factory``,
+``gpu_info`` and ``gpu_refresh`` instead.
+
 Which files and device: with device ``auto``, the GPU (fp32) files on CUDA if
-``detect_gpu().cuda_ready`` and they're installed; otherwise the int8 ``cpu``
-variant if installed; otherwise the fp32 files on the CPU. ``gpu`` and ``cpu``
-force the device; the engine falls back to the CPU with an explanation if the GPU
-can't be used. If the GPU fails in the middle of a recognition, the model is
-reloaded on the CPU for the rest of the run, since a CUDA error usually leaves
-the GPU unusable for the process, and that segment is recognised again there.
+the GPU check (``gpu_info``) says CUDA works and they're installed; otherwise
+the int8 ``cpu`` variant if installed; otherwise the fp32 files on the CPU.
+``gpu`` and ``cpu`` force the device; the engine falls back to the CPU with an
+explanation if the GPU can't be used.
+
+If a recognition fails on the GPU (a CUDA error, or its speech helper ended),
+the engine is unloaded, which ends its helper, and the segment is recognised
+again on the GPU in a new one. A CUDA error can leave the GPU unusable for the
+process it happened in (a driver reset does that to every process using it),
+but a new process starts afresh. If the GPU fails again before it has recognised
+anything since, the segment is recognised again on the CPU, and the GPU is given
+up until Whisp restarts (``MSG_GPU_LOST``), even with device ``gpu``. A helper
+that dies while loading a model onto the GPU points at the driver or the card,
+so then the GPU is given up at once and the model loads on the CPU. On the CPU,
+a lost engine (``EngineLost``: its process ended) is unloaded and the segment is
+recognised again on a new one; other failures just fail that segment. No
+segment is tried more than three times in all (``SEGMENT_TRIES``). A failed
+preview counts on the GPU like a segment but is never tried again. While Whisp
+is closing nothing new is loaded: a segment that would have been tried again is
+answered with ``MSG_CLOSING`` instead.
 """
 
 from __future__ import annotations
@@ -45,7 +67,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -53,8 +75,9 @@ import numpy as np
 from PySide6.QtCore import QObject, Signal
 
 from whisp.core.asr.downloads import DownloadCancelled, DownloadError, ProgressCallback
-from whisp.core.asr.engine import CPU, CUDA, EngineError, EngineFactory, EngineSpec, load_engine
-from whisp.core.asr.gpu import GpuInfo, detect_gpu, install_cuda_runtime, refresh_gpu
+from whisp.core.asr.engine import CPU, CUDA, EngineError, EngineFactory, EngineLost, EngineSpec
+from whisp.core.asr.gpu import GpuInfo, install_cuda_runtime
+from whisp.core.asr.helper import SpeechHelper
 from whisp.core.types import SAMPLE_RATE, AsrResult, EngineState, EngineStatus, Segment
 
 if TYPE_CHECKING:
@@ -71,6 +94,12 @@ FINISHED_SESSIONS_KEPT = 256
 """Recently finished or discarded sessions remembered so their late previews are ignored."""
 IDLE_CHECK_S = 5.0
 """While waiting to unload an idle model, the deadline is checked again at least this often."""
+SEGMENT_TRIES = 3
+"""Most times one segment is recognised, whatever goes wrong: say on the GPU, on the GPU again in a new speech
+helper, then on the CPU."""
+GPU_FAILURES_TO_GIVE_UP = 2
+"""Recognitions that fail on the GPU, with none working there in between, before the GPU is given up until Whisp
+restarts. A failure before that only ends the speech helper (see the module docstring)."""
 
 MSG_NOT_DOWNLOADED = "{name} isn't downloaded yet. Download it in Settings to start dictating."
 MSG_UNKNOWN_MODEL = "The chosen speech model isn't available in this version of Whisp. Pick one in Settings."
@@ -166,16 +195,24 @@ class AsrService(QObject):
         settings: SettingsStore,
         models: ModelManager,
         *,
-        engine_factory: EngineFactory = load_engine,
-        gpu_info: Callable[[], GpuInfo] = detect_gpu,
+        engine_factory: EngineFactory | None = None,
+        gpu_info: Callable[[], GpuInfo] | None = None,
         gpu_installer: GpuInstaller = install_cuda_runtime,
-        gpu_refresh: Callable[[], GpuInfo] = refresh_gpu,
+        gpu_refresh: Callable[[], GpuInfo] | None = None,
         clock: Callable[[], float] = time.monotonic,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings
         self._models = models
+        self._helper: SpeechHelper | None = None
+        """The speech helper process behind the defaults (it starts only when used); None when every default
+        was replaced (tests)."""
+        if engine_factory is None or gpu_info is None or gpu_refresh is None:
+            self._helper = SpeechHelper()
+            engine_factory = engine_factory or self._helper.load_engine
+            gpu_info = gpu_info or self._helper.gpu_info
+            gpu_refresh = gpu_refresh or self._helper.refresh_gpu
         self._factory = engine_factory
         self._gpu_info = gpu_info
         self._gpu_installer = gpu_installer
@@ -200,6 +237,9 @@ class AsrService(QObject):
         self._retained: str | None = None
         self._last_used = clock()
         self._gpu_lost = False
+        """The GPU was given up until Whisp restarts: every plan says CPU from then on."""
+        self._gpu_failures = 0
+        """Recognitions that failed on the GPU since the last one that worked there (see ``_after_failure``)."""
         settings.changed.connect(self._on_settings_changed)
         models.changed.connect(self._on_models_changed)
 
@@ -215,7 +255,10 @@ class AsrService(QObject):
         self._thread.start()
 
     def shutdown(self) -> None:
-        """Answer queued work, unload the model and stop the worker. Waits up to two seconds."""
+        """Answer queued work, unload the model and stop the worker, then end the speech helper process.
+
+        Waits up to two seconds for a recognition in progress to finish; the helper's end then fails it.
+        """
         with self._cond:
             if self._closed:
                 return
@@ -232,11 +275,12 @@ class AsrService(QObject):
             thread = self._thread
         for job in pending:
             job.fail(MSG_CLOSING)
-        if thread is None or thread is threading.current_thread():
-            return
-        thread.join(SHUTDOWN_WAIT_S)
-        if thread.is_alive():
-            log.warning("Speech recognition didn't stop within %.1f s", SHUTDOWN_WAIT_S)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(SHUTDOWN_WAIT_S)
+            if thread.is_alive():
+                log.warning("Speech recognition didn't stop within %.1f s", SHUTDOWN_WAIT_S)
+        if self._helper is not None:
+            self._helper.shutdown()
 
     @property
     def status(self) -> EngineStatus:
@@ -258,6 +302,13 @@ class AsrService(QObject):
         with self._cond:
             if not self._closed:
                 self._queue_command(_Refresh(_Reason.RELOAD))
+
+    def gpu_info(self) -> GpuInfo:
+        """What the graphics card can do for speech recognition. Any thread; never raises.
+
+        Blocking: the first time it can take a moment, since it checks the GPU. Don't call it on the GUI thread.
+        """
+        return self._gpu_info()
 
     @property
     def gpu_runtime_installing(self) -> bool:
@@ -498,6 +549,17 @@ class AsrService(QObject):
         return self._load(plan)
 
     def _load(self, plan: _Plan) -> AsrEngine | None:
+        """Load the plan's model and report it ready. None, with the status saying why, if it can't be loaded.
+
+        If the speech helper dies while loading the model onto the GPU (``EngineLost``: a crash in the NVIDIA
+        driver or libraries), the GPU is given up at once until Whisp restarts. Unlike a failed recognition,
+        this isn't tried again on the GPU: a crash while loading points at the driver or the card. The model
+        loads on the CPU instead, and the status says why (``MSG_GPU_LOST``). Every plan says CPU from then on,
+        so the engine's key matches the next plan and the next job doesn't load it again. Nothing loads while
+        Whisp is closing.
+        """
+        if self._closing:
+            return None  # nothing new loads while Whisp closes
         info = plan.info
         device, device_name = (CUDA, self._gpu_info().name or "NVIDIA GPU") if plan.use_cuda else (CPU, "CPU")
         self._set_status(
@@ -513,6 +575,13 @@ class AsrService(QObject):
             engine = self._factory(spec)
         except EngineError as exc:
             self._models.release(info.id)
+            if isinstance(exc, EngineLost) and plan.use_cuda and not self._closing:
+                log.error(
+                    "The speech helper ended while loading %s onto the GPU; switching to the CPU until Whisp restarts",
+                    info.id,
+                )
+                self._gpu_lost = True
+                return self._load(replace(plan, use_cuda=False))
             self._failed_key = plan.key
             log.warning("Couldn't load %s: %s", info.id, exc)
             self._set_status(EngineStatus(EngineState.ERROR, info.id, message=str(exc)))
@@ -560,27 +629,47 @@ class AsrService(QObject):
         self._set_status(EngineStatus(EngineState.UNLOADED, model_id))
 
     def _recognize(self, job: _SegmentJob) -> None:
+        """Recognise a segment and answer its job, exactly once.
+
+        If the engine is let go after a failure (see ``_after_failure``), the segment is recognised again on a
+        newly loaded one, so its words aren't lost. That's on the GPU in a new speech helper after a first
+        failure there, on the CPU once the GPU is given up, and on the CPU again after a lost engine there.
+        Whatever the reasons, a segment is tried at most ``SEGMENT_TRIES`` times in all. While Whisp is closing
+        nothing new is loaded: the job is answered with ``MSG_CLOSING`` instead.
+        """
         segment = job.segment
+        tries = 0
         while True:
             engine = self._ensure_engine()
             if engine is None:
-                job.fail(self.status.message or MSG_LOAD_FAILED)
+                job.fail(MSG_CLOSING if self._closing else (self.status.message or MSG_LOAD_FAILED))
                 return
             language = self._settings.current.transcription.language
+            tries += 1
             started = time.perf_counter()
             try:
                 text, detected = engine.transcribe(np.asarray(segment.samples, dtype=np.float32), language)
-            except Exception:
+            except Exception as exc:
                 log.exception("Recognising segment %d of session %s failed", segment.index, segment.session_id)
-                if not self._after_failure(engine):
+                if not self._after_failure(engine, exc) or tries >= SEGMENT_TRIES:
                     job.fail(MSG_RECOGNITION_FAILED)
                     return
-                # The GPU was given up (at most once per run): these words get a second try on the CPU.
-                log.info("Recognising segment %d of session %s again on the CPU", segment.index, segment.session_id)
+                if self._closing:
+                    job.fail(MSG_CLOSING)
+                    return
+                # The engine was let go (it failed on the GPU, or its process ended): these words get another try.
+                log.info(
+                    "Recognising segment %d of session %s again (try %d of at most %d)",
+                    segment.index,
+                    segment.session_id,
+                    tries + 1,
+                    SEGMENT_TRIES,
+                )
                 continue
             finally:
                 self._last_used = self._clock()
             break
+        self._after_success(engine)
         took_ms = int((time.perf_counter() - started) * 1000)
         log.info(
             "Session %s segment %d: %d ms of audio recognised in %d ms on %s (%d words)",
@@ -594,6 +683,12 @@ class AsrService(QObject):
         job.answer(AsrResult(segment.session_id, segment.index, text, job.audio_ms, took_ms, language=detected))
 
     def _preview(self, job: _PreviewJob) -> None:
+        """Recognise a live preview and pass on its text, if any. A failed preview is never tried again.
+
+        Otherwise a preview counts like a segment (see ``_after_failure``): a failure lets go of an engine that
+        can't be used any more, so the next job loads a new one, and on the GPU it counts toward giving up the
+        GPU. A success on the GPU ends a run of GPU failures.
+        """
         engine = self._ensure_engine()
         if engine is None:
             return
@@ -601,12 +696,13 @@ class AsrService(QObject):
         started = time.perf_counter()
         try:
             text, _ = engine.transcribe(np.asarray(job.samples, dtype=np.float32), language)
-        except Exception:
+        except Exception as exc:
             log.exception("Live preview for session %s failed", job.session_id)
-            self._after_failure(engine)
+            self._after_failure(engine, exc)
             return
         finally:
             self._last_used = self._clock()
+        self._after_success(engine)
         log.debug("Preview for session %s in %d ms", job.session_id, int((time.perf_counter() - started) * 1000))
         if not text:
             return
@@ -615,15 +711,41 @@ class AsrService(QObject):
         except Exception:
             log.exception("A live preview callback failed")
 
-    def _after_failure(self, engine: AsrEngine) -> bool:
-        """After a failed recognition: give up the GPU if that's where it failed. True if it was given up now."""
-        if engine.device != CUDA or self._gpu_lost:
+    def _after_failure(self, engine: AsrEngine, error: Exception) -> bool:
+        """After a failed recognition: let go of the engine if it can't be used any more. True if it was let go.
+
+        Letting go unloads the engine, which ends its speech helper; the next job loads a new one. On the GPU
+        the engine is let go after any failure, ``EngineLost`` included, since CUDA may be broken in that helper
+        but not in a new one. The GPU itself is kept, so the next load starts a new helper on it, until it has
+        failed ``GPU_FAILURES_TO_GIVE_UP`` times with no success there in between (see ``_after_success``).
+        Then it's given up until Whisp restarts, and the next load is on the CPU. On the CPU the engine is let
+        go only when it was lost (``EngineLost``: its process ended); after any other failure it's kept. While
+        Whisp is closing no failure is counted, since nothing loads again anyway.
+        """
+        if engine.device == CUDA:
+            if not self._closing and not self._gpu_lost:
+                self._gpu_failures += 1
+                if self._gpu_failures < GPU_FAILURES_TO_GIVE_UP:
+                    log.warning("Speech recognition failed on the GPU; trying the GPU again in a new speech helper")
+                else:
+                    log.error("Speech recognition failed on the GPU again; switching to the CPU until Whisp restarts")
+                    self._gpu_lost = True
+        elif not isinstance(error, EngineLost):
             return False
-        log.error("Speech recognition failed on the GPU; switching to the CPU until Whisp restarts")
-        self._gpu_lost = True
         self._unload()
         self._set_status(EngineStatus(EngineState.UNLOADED, self._settings.current.transcription.model_id))
         return True
+
+    def _after_success(self, engine: AsrEngine) -> None:
+        """After a recognition that worked: on the GPU, it ends a run of GPU failures (see ``_after_failure``)."""
+        if engine.device == CUDA:
+            self._gpu_failures = 0
+
+    @property
+    def _closing(self) -> bool:
+        """True once ``shutdown`` was called. From then on nothing new is loaded."""
+        with self._cond:
+            return self._closed
 
     def _settings_device(self) -> str:
         return self._settings.current.transcription.device

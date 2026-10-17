@@ -43,8 +43,9 @@ src/whisp/
       downloads.py       resumable, verified HTTP downloads with progress
       manager.py         ModelManager: install / delete / locate models
       gpu.py             GPU detection and NVIDIA runtime library setup
-      engine.py          OnnxAsrEngine: load + transcribe with onnx-asr
-      service.py         AsrService: worker thread owning the loaded model
+      engine.py          OnnxAsrEngine: load + transcribe with onnx-asr (in the speech helper)
+      helper.py          SpeechHelper: the speech helper process, where the model and CUDA run
+      service.py         AsrService: worker thread owning the engine (the model runs in the helper)
     text/
       context.py         TextContext, app categorisation
       rules.py           filler removal, voice commands, dictionary, snippets, styles
@@ -64,6 +65,7 @@ src/whisp/
     autostart.py         "launch at sign-in" via the HKCU Run key
     audio_mute.py        mute other apps while dictating (crash-safe restore)
     instance.py          single-instance guard + activation message
+    jobs.py              Job Objects: child processes that can't outlive Whisp
     window.py            DWM/Win32 window styling helpers
     system.py            reduced-motion, theme, DPI and misc system queries
   storage/
@@ -82,7 +84,7 @@ src/whisp/
     delivery.py          DeliveryService: text processing -> insertion -> history
     sounds.py            short UI sounds (synthesised, no audio files)
     tray.py              system tray icon and menu
-    logging_setup.py     rotating logs, crash capture
+    logging_setup.py     rotating logs, crash capture; logging in helper processes
   assets/
     models/silero_vad.onnx (+ licence)
     brand/               logo and icons
@@ -96,7 +98,9 @@ tests/                   pytest suite mirroring src/whisp/
 | GUI (main) | Qt | Controller state machine, overlay, tray, main window. Never blocks. |
 | PortAudio callback | `core/audio.py` | Copies frames into a queue, computes the level. Nothing else. |
 | `whisp-pipeline` | `SessionPipeline` | Reads mic frames, runs VAD + segmenter, submits segments, assembles transcripts. |
-| `whisp-asr` | `AsrService` | Owns the model. Loads/unloads it and runs every transcription, one at a time. |
+| `whisp-asr` | `AsrService` | Owns the engine (the model itself runs in the speech helper). Loads/unloads it and runs every transcription, one at a time. |
+| `whisp-speech` (a process) | `SpeechHelper` | The speech helper: a child process that owns CUDA and the loaded model. Serves one request at a time. |
+| `whisp-speech-linger` | `SpeechHelper` | Timer: ends a speech helper that has no model `LINGER_S` (10 s) after its last request. |
 | `whisp-delivery` | `DeliveryService` | Text rules, optional polish, insertion, history — strictly in session order. |
 | `whisp-hotkeys` | `HotkeyService` | Win32 message loop for `RegisterHotKey`, the low-level hook and raw input. |
 | `whisp-foreground` | `ForegroundWatcher` | Win32 message loop for the foreground-change event hook. |
@@ -105,7 +109,8 @@ tests/                   pytest suite mirroring src/whisp/
 
 Cross-thread communication uses Qt signals (queued automatically when emitted
 from a worker thread) or thread-safe queues. Worker callbacks never touch
-widgets.
+widgets. The speech helper is a separate process: Whisp talks to it over a pipe
+(see `core/asr`).
 
 ## A dictation, end to end
 
@@ -116,8 +121,10 @@ widgets.
 3. `SessionPipeline` opens the microphone on its own thread. Frames flow through
    `SileroVad` and `Segmenter`. Each completed segment (at a natural pause) goes to
    `AsrService.submit()` right away, so long dictations are mostly transcribed
-   before the user stops. With live preview on, the in-progress tail is sent to
-   `AsrService.submit_preview()` about once a second; results update the overlay.
+   before the user stops. On `whisp-asr`, `AsrService` sends the segment's audio to
+   the speech helper process, which runs the model and sends the text back. With
+   live preview on, the in-progress tail is sent to `AsrService.submit_preview()`
+   about once a second; results update the overlay.
 4. On release: if the key was held shorter than `hotkeys.tap_to_lock_ms`, the
    session switches to `HANDS_FREE` and keeps recording. Otherwise the controller
    calls `SessionPipeline.stop(id)`.
@@ -358,6 +365,11 @@ class GpuInfo:
 def detect_gpu() -> GpuInfo   # cached after first call; any thread
 def refresh_gpu() -> GpuInfo
 def prepare_cuda() -> bool    # make CUDA/cuDNN loadable (pip wheels in dev, the runtime pack when frozen)
+    # These three load CUDA, which then stays until the process ends: only the speech helper calls them.
+def precheck() -> GpuInfo | None
+    # detect_gpu's answer when it's clear without CUDA (no NVIDIA card, driver not responding or too old,
+    # no GPU runtime to load); None when only a real CUDA check can tell. Loads no NVIDIA runtime library,
+    # so the app process may call it. Any thread; not cached.
 def install_cuda_runtime(progress=None, cancel=None, *, directory=None, client=None) -> None   # blocking
 def runtime_installed(directory: Path | None = None) -> bool
 def cuda_provider_options() -> dict[str, Any]   # cudnn_conv_algo_search=HEURISTIC
@@ -369,23 +381,160 @@ class EngineSpec:
     folders: dict[str, Path]  # installed variants
     use_cuda: bool
     cpu_threads: int = 0      # 0 = performance cores
-def load_engine(spec: EngineSpec) -> AsrEngine     # warmed up; raises EngineError
+class EngineError(Exception): ...    # the model couldn't be loaded; str() is user-facing
+class EngineLost(EngineError): ...   # the engine stopped for good (its process ended); a new one can be loaded
+def load_engine(spec: EngineSpec) -> AsrEngine     # warmed up; raises EngineError. Only the speech helper calls it
 class AsrEngine(Protocol):
     device: str; device_name: str; variant: str; notice: str | None
     def transcribe(self, samples: np.ndarray, language: str) -> tuple[str, str | None]
     def close(self) -> None
+```
 
+```python
+# helper.py (no Qt: the app process imports it, and the speech helper process runs it)
+START_TIMEOUT_S = 60.0     # a new helper must say it's ready within this long
+EXIT_WAIT_S = 2.0          # a helper asked to exit gets this long before it's killed
+LINGER_S = 10.0            # a helper without a model stays this long after its last request
+HELPER_NAME = "whisp-speech"   # the helper's process name; the thread name of its records in whisp.log
+MSG_HELPER_FAILED, MSG_HELPER_START_FAILED, MSG_CLOSING    # user-facing messages
+def check_gpu(refresh: bool) -> GpuInfo   # the default GPU check, run in the helper: refresh_gpu() or detect_gpu()
+
+@dataclass(frozen=True)
+class Loaded:              # the helper's answer to a load
+    device: str
+    device_name: str
+    variant: str
+    notice: str | None
+    gpu: GpuInfo | None    # check_gpu(False) when the model could use CUDA, else None; updates the GPU cache
+
+class SpeechHelper:        # any thread; requests take turns
+    def __init__(self, *, loader: Callable[[EngineSpec], AsrEngine] = load_engine,
+                 gpu_check: Callable[[bool], GpuInfo] = check_gpu, linger_s: float = LINGER_S,
+                 start_timeout_s: float = START_TIMEOUT_S, exit_wait_s: float = EXIT_WAIT_S): ...
+        # loader and gpu_check run in the helper, so they must be module-level functions (pickled by reference)
+    def gpu_info(self) -> GpuInfo
+        # Blocking; never raises; cached for the session. Asks gpu.precheck() first (no CUDA, never waits),
+        # then a CUDA check in a helper (see "When a helper runs" below).
+    def refresh_gpu(self) -> GpuInfo       # like gpu_info, after forgetting the cache and renewing the hardware list
+    def load_engine(self, spec: EngineSpec) -> RemoteEngine
+        # Blocking; AsrService's default engine_factory. Reuses a lingering helper, else starts one. Raises
+        # EngineError (the helper's message) when the model can't load, EngineError(MSG_HELPER_START_FAILED)
+        # when no helper starts, EngineError(MSG_CLOSING) after shutdown, EngineLost when the helper dies.
+    def ping(self) -> int                  # start a helper if none runs; its pid (--diagnostics); raises EngineError
+    def shutdown(self) -> None             # kill the helper now, close the job; no helper starts after it. Idempotent
+    pid: int | None                        # property; the running helper's process id, or None
+
+class RemoteEngine:        # an AsrEngine whose model runs in the helper; made by SpeechHelper.load_engine
+    device: str; device_name: str; variant: str; notice: str | None
+    def transcribe(self, samples: np.ndarray, language: str) -> tuple[str, str | None]   # blocking
+        # EngineLost once the helper has ended (MSG_HELPER_FAILED; MSG_CLOSING after shutdown),
+        # RuntimeError("<Type>: <message>") for an error the helper survived (a CUDA error, say),
+        # EngineError(engine.MSG_CLOSED) after close().
+    def close(self) -> None   # end the helper: ask it to exit, wait up to EXIT_WAIT_S, then kill it; idempotent
+```
+
+**Why a separate process.** CUDA gives its memory back only when its process
+ends. Measured with Parakeet v2 on an RTX 4070, a process that has run the model
+on the GPU holds about 1 GB of RAM and 3.2 GB of graphics memory for as long as
+it lives; unloading the model in that process frees only about 140 MB. So the
+app process never loads CUDA or a speech model: it never calls
+`engine.load_engine`, `gpu.detect_gpu`, `gpu.refresh_gpu` or `gpu.prepare_cuda`.
+(Importing `engine` and `gpu` for their types and messages is fine, and
+`gpu.precheck` loads no NVIDIA runtime library.) The speech helper does both,
+and Whisp ends it whenever no model is loaded. That is what lets "Keep the model
+ready" (`transcription.unload_after_minutes`) really free the memory.
+
+**When a helper runs.**
+
+- While a `RemoteEngine` is attached to it. One engine at a time: loading a
+  model ends a helper that holds another, and the old engine then raises
+  `EngineError(MSG_CLOSED)`.
+- A helper without an engine (started for a GPU check or `ping`, or left after a
+  failed load) lingers `LINGER_S` after its last request. Then
+  `whisp-speech-linger` ends it, unless a model was loaded in it meanwhile. At
+  start-up Whisp checks the GPU and then loads the model, so the load reuses the
+  helper instead of setting up CUDA twice.
+- If a helper dies while loading a model, `load_engine` raises `EngineLost`
+  (`MSG_HELPER_FAILED`). `AsrService` decides what happens next: on the GPU, it
+  gives up the GPU and loads the model on the CPU.
+- The CUDA check never runs in a helper whose model runs on the CPU: CUDA's
+  memory would stay in it for as long as the model does. `gpu_info()` then
+  checks in a helper of its own, which ends as soon as it has answered.
+- `gpu.precheck()`'s answers never wait for a request in progress. If a helper
+  dies during a CUDA check, `gpu_info()` answers `cuda_ready=False` with
+  `gpu.MSG_GPU_FAILED` and keeps that answer for the session, so a broken driver
+  can't crash one helper after another. If no helper can start, the same answer
+  is kept until one does (the speech worker asks for every job, and would
+  otherwise start a helper each time); while Whisp is closing it isn't kept.
+- `shutdown()` doesn't wait for a request in progress. It kills every helper (a
+  separate small lock guards the process handles), and the request fails with
+  `EngineLost(MSG_CLOSING)`.
+- Each `SpeechHelper` puts its helper into a job object of its own
+  (`platform/win32/jobs.py`), so the helper ends if Whisp exits or crashes.
+  multiprocessing can't start a process suspended, so a helper runs for a moment
+  before it's in the job. It also exits by itself as soon as Whisp's end of the
+  pipe closes.
+
+**The conversation.** A duplex multiprocessing pipe (spawn context) carries
+pickled tuples, one request and its reply at a time:
+
+| Whisp sends | The helper replies |
+|---|---|
+| `("ping",)` | `("ok", pid)` |
+| `("gpu", refresh)` | `("ok", GpuInfo)` |
+| `("load", EngineSpec)` | `("ok", Loaded)` or `("engine_error", message)` |
+| `("transcribe", samples, language)` | `("ok", (text, language or None))` or `("error", "<Type>: <message>")` |
+| `("exit",)` | nothing: it closes the model and exits |
+
+A new helper first sends `("ready", pid)`; one that doesn't within
+`START_TIMEOUT_S` is killed. The helper's end of the pipe is put straight into
+the new process, so it closes with the helper even if the helper dies before it
+gets going. Whisp waits on the pipe and the helper's process handle together, so
+a helper that dies is noticed at once. There's no time limit per request: a
+long load or recognition is fine, and `shutdown` can always end the wait.
+Everything sent must be Qt-free (never `Settings`): unpickling imports each
+object's module in the helper, which never imports Qt.
+
+**Logs.** The helper sets up logging with `logging_setup.setup_helper_logging`
+at the app's log level. At any time it may send a record as `("log", fields)`,
+with the message already formatted and any traceback as text. Whisp writes it to
+its own log if the logger of that name wants that level (see Errors). Whisp logs
+each helper's start (`Speech helper started (pid N) in X ms`) and end. An
+unexpected end shows the exit code in hex, because native crashes end with an
+NTSTATUS code such as `0xC0000005`. Transcript text never goes into a log record
+or an error.
+
+**Packaged builds.** multiprocessing starts a helper as another copy of the
+program: `Whisp.exe --multiprocessing-fork …`. The runtime hook
+`packaging/pyi_rth_whisp_helper.py` (registered in `packaging/whisp.spec`) runs
+before PyInstaller's own hooks and hands that launch to
+`multiprocessing.freeze_support()`, so the helper never loads Qt. Any error
+other than `SystemExit` ends it with exit code 1 (traceback to `crash.log`, best
+effort) instead of an error dialog. PyInstaller's own runtime hooks therefore
+never run in a helper: a library the helper starts using must work without its
+hook. `__main__.py` keeps its code under the `__main__` guard, as
+multiprocessing requires of a main module, and hands a `--multiprocessing-fork`
+launch to `freeze_support()` too, as a fallback.
+
+**Diagnostics.** `--diagnostics` starts a helper and asks it about the GPU the
+way the app does. `scripts/build.ps1` runs it on the built app as a smoke test
+and looks for its `Speech helper started in N ms` line, so keep that line.
+
+```python
 # service.py
 class AsrService(QObject):
     status_changed = Signal(object)          # EngineStatus
     gpu_runtime_progress = Signal(object, object)   # bytes_done, bytes_total
     gpu_runtime_finished = Signal(object)           # GpuInfo; the model then reloads onto the GPU
     gpu_runtime_failed = Signal(str)                # message, "" if the user cancelled
-    def __init__(self, settings: SettingsStore, models: ModelManager, *, engine_factory=load_engine,
-                 gpu_info=detect_gpu, gpu_installer=install_cuda_runtime, gpu_refresh=refresh_gpu,
+    def __init__(self, settings: SettingsStore, models: ModelManager, *, engine_factory=None,
+                 gpu_info=None, gpu_installer=install_cuda_runtime, gpu_refresh=None,
                  clock=time.monotonic, parent=None): ...
+        # engine_factory, gpu_info and gpu_refresh left None come from the service's own SpeechHelper
+        # (its load_engine, gpu_info and refresh_gpu). The helper process starts only when used.
     def start(self) -> None                  # starts worker; loads the configured model if installed
     def shutdown(self) -> None
+        # Answers queued work, stops the worker (waits up to 2 s), then ends the service's speech helper.
     @property
     def status(self) -> EngineStatus
     def ensure_loaded(self) -> None          # async; re-checks installs; no-op if ready or loading
@@ -397,6 +546,9 @@ class AsrService(QObject):
                        callback: Callable[[str], None]) -> None
         # Lowest priority; only the newest preview per session is kept; called at most once, only with text.
     def discard(self, session_id: str) -> None   # drop queued work for a cancelled session
+    def gpu_info(self) -> GpuInfo
+        # Any thread; never raises. Blocking: the first call may check CUDA in the speech helper,
+        # so never call it on the GUI thread.
     def install_gpu_runtime(self) -> bool        # async; False if already running
     def cancel_gpu_runtime(self) -> None
     gpu_runtime_installing: bool                 # property
@@ -405,16 +557,29 @@ class AsrService(QObject):
 `AsrService` reloads on its own when `transcription.model_id` or
 `transcription.device` change (`transcription.language` is read per job), and
 unloads after `transcription.unload_after_minutes` of idleness (0 = never).
-Parakeet runs through onnx-asr's model classes with a subclass that clamps the
-encoder's reported lengths (onnx-asr issue #138: it otherwise crashes on some
-clip lengths). Whisper output of three words or fewer is double-checked with the
-VAD (it invents "you" on silence), and a loop guard cuts repeated sentences.
+Unloading ends the speech helper, so the model's memory, graphics memory
+included, really is freed. Parakeet runs through onnx-asr's model classes with a
+subclass that clamps the encoder's reported lengths (onnx-asr issue #138: it
+otherwise crashes on some clip lengths). Whisper output of three words or fewer
+is double-checked with the VAD (it invents "you" on silence), and a loop guard
+cuts repeated sentences.
 
-If the GPU fails mid-recognition (a driver reset, out of graphics memory), the
-service moves to the CPU and recognises that segment again there, at most once,
-so no sentence is lost. A model that loads on the GPU but fails its warm-up run
-falls back to the CPU with a notice. Submitting a segment drops its session's
-queued preview, which would be ignored anyway.
+If a recognition fails on the GPU (a CUDA error, a driver reset, or the speech
+helper ended), the engine is unloaded, which ends its helper, and the segment is
+recognised again on the GPU in a new helper: a broken CUDA context dies with its
+process. If the GPU fails again before it has recognised anything since
+(`GPU_FAILURES_TO_GIVE_UP`), the service gives up the GPU until Whisp restarts
+(`MSG_GPU_LOST`, even with device `gpu`) and recognises the segment again on the
+CPU. A success on the GPU ends the run of failures. If the helper dies while
+loading a model onto the GPU, the GPU is given up at once and the model loads on
+the CPU. On the CPU, a lost engine (`EngineLost`) is unloaded and the segment is
+recognised again on a new one; other failures fail that segment. No segment is
+tried more than three times (`SEGMENT_TRIES`), and each job still gets exactly
+one callback. A failed preview counts on the GPU like a segment but is never
+tried again. While Whisp is closing nothing loads again: a segment that would be
+tried again is answered with `MSG_CLOSING`. A model that loads on the GPU but
+fails its warm-up run falls back to the CPU with a notice. Submitting a segment
+drops its session's queued preview, which would be ignored anyway.
 
 Whisper writes at most 444 tokens per pass, and at most 64 per second of audio
 (English needs about 4, Burmese about 55). A few seconds of Burmese, Malayalam,
@@ -525,9 +690,10 @@ class LlmRuntime(QObject):
 
 The server is a pinned llama.cpp `llama-server.exe` build (CUDA 13 / CUDA 12 /
 Vulkan / CPU, chosen from `core.hardware`), run as a child process on 127.0.0.1
-with a random per-launch API key, inside a Windows Job Object so it can never
-outlive Whisp. Start it after the speech model has loaded, so it sizes itself to
-the GPU memory that's really free. The server gets only the environment it needs
+with a random per-launch API key, inside a Windows Job Object
+(`platform/win32/jobs.py`) so it can never outlive Whisp. Start it after the
+speech model has loaded, so it sizes itself to the GPU memory that's really
+free. The server gets only the environment it needs
 (Windows and temp folders, app-data folders, the CUDA device variables, a `PATH`
 of its own folder and Windows', and the key). Only `llama-server.exe`, the
 libraries it loads and their licences are unpacked from the release zip.
@@ -656,7 +822,24 @@ class SingleInstance(QObject):
 def style_overlay_window(widget: QWidget) -> None   # no-activate, tool window, topmost
 def set_click_through(widget: QWidget, enabled: bool) -> None
 def style_app_window(widget: QWidget, *, dark: bool) -> None   # dark title bar, caption colour
+
+# jobs.py
+class JobObject:
+    def __init__(self) -> None: ...       # raises OSError
+    def assign(self, pid: int) -> None    # put a running process into the job; raises OSError
+    def terminate(self) -> None           # kill every process in the job now
+    def close(self) -> None               # Windows kills every process still in it; idempotent
+def spawn_in_job(job: JobObject, args: list[str], *, cwd: Path | None, env: dict[str, str] | None) -> subprocess.Popen
+    # Starts args hidden and suspended, puts the process into the job, then lets it run. Raises OSError.
 ```
+
+A job kills every process in it when its handle closes. Whisp holds the handle
+while it runs, so when Whisp exits or crashes, Windows ends those processes too.
+A process that crashes inside a job ends at once, instead of showing an error
+dialog that would keep it alive. Jobs are unnamed and their handles can't be
+inherited. The AI server starts with `spawn_in_job`, so it never runs outside
+its job. The speech helper is started by multiprocessing and put into its own job
+right after it starts.
 
 ### storage
 
@@ -758,7 +941,9 @@ through one QWebChannel object, `bridge`, with a single RPC slot
 `{"error": message}`, or `{"pending": id}` for slow calls whose result follows as
 a `call.result` event) and one signal `event(name: str, payload_json: str)`. The
 method and event tables live in the `ui/main_window/bridge.py` docstring. Stored
-API keys never travel back to the page.
+API keys never travel back to the page. GPU facts (`gpu.info`, `models.list`)
+come from `AppServices.asr.gpu_info()`, asked on a worker thread because the
+first call can take seconds; the window never runs the CUDA check itself.
 
 ### app
 
@@ -816,6 +1001,15 @@ class AppController(QObject):
     def problem(self) -> str | None
     is_recording: bool; recording_mode: RecordingMode | None; is_paused: bool
     binding_errors: dict[str, str]; last_result: DeliveryResult | None; state: AppState
+
+# logging_setup.py
+def setup_logging(logs_dir: Path, *, level: int = logging.INFO) -> Path   # the app process; returns the log file
+def setup_helper_logging(handler: logging.Handler, *, role: str, logs_dir: Path | None, level: int) -> None
+    # A helper process. Never imports Qt and opens no log file: handler (which passes records to the app
+    # process) becomes the root logger's only handler. Installs the same hooks as setup_logging. With
+    # logs_dir, native crashes are appended to its crash.log under a header naming role; never rotated here.
+def active_logs_dir() -> Path | None    # the logs folder logging was set up with, or None; SpeechHelper passes it on
+def shutdown_logging() -> None          # undoes either setup
 ```
 
 ## Recording state machine (AppController)
@@ -860,6 +1054,10 @@ shorter chord fires first:
 - Every caught exception is logged with `log.exception(...)`.
 - `logging_setup` installs `sys.excepthook`, `threading.excepthook`, a Qt message
   handler and `faulthandler` (native crashes go to `logs/crash.log`).
+- The speech helper logs through the app process: its records land in `whisp.log`
+  with the thread name `whisp-speech` (`whisp-speech/<thread>` for its other
+  threads). It appends its native crashes to the same `crash.log` and never
+  rotates it: the app process has the file open, so Windows won't rename it.
 - Never log transcript text, selections, clipboard contents or window titles.
   Log lengths and counts instead. Dataclass fields that hold them use
   `field(repr=False)`, so logging an object can't leak them either.
@@ -874,6 +1072,20 @@ marked `gpu`, `models` or `desktop` and are skipped unless enabled with
 the focus only from the app that started them, only while nobody touches the
 keyboard or mouse, and keep it until the run ends: Windows lets an app take the
 focus only while it has it, so handing it back between tests would lock them out.
+
+The speech helper tests (`tests/core/asr/test_asr_helper.py`) start real helper
+processes. Their loader and GPU check are the fakes in
+`tests/helpers/fake_speech.py`: module-level functions (the helper finds them by
+name) that import no Qt, like the real ones; `tests/helpers/broken_speech_helper.py`
+fails to import inside a helper, to test a helper that dies while starting. Two
+tests guard the rule that CUDA stays out of the app process, each in a fresh
+Python process (earlier in-process GPU tests may already have loaded CUDA into
+pytest's): one imports the app's speech modules, checks the GPU the app's way and
+runs the VAD, then fails if any CUDA library is loaded; the other (`gpu`,
+`models`) recognises speech with the real model on the GPU in a helper and
+checks the same. `tests/core/asr/test_asr_service_helper.py` runs `AsrService`
+with a real helper (fake engines inside), for the paths that cross the process
+boundary.
 
 ## Conventions
 

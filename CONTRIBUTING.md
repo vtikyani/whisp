@@ -55,6 +55,7 @@ A few rules hold everywhere:
 1. **Never lose words.** Audio captured before the user stops is always transcribed and delivered.
 2. **Never block the GUI thread.** No waiting, sleeping, network, disk-heavy or model work on it.
 3. **Private by default.** Transcript text is never logged, and nothing leaves the PC unless the user sets up an external AI server.
+4. **Keep CUDA out of the app process.** Speech models load, and CUDA runs, only in the speech helper process. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains why.
 
 ## Build the app
 
@@ -63,7 +64,7 @@ A few rules hold everywhere:
 .\scripts\build.ps1 -Installer   # also dist\Whisp-Setup-<version>.exe (needs Inno Setup 6.7+)
 ```
 
-The build runs PyInstaller from its own environment, `build\env`, which uv makes from `uv.lock` each time. So the app holds exactly the locked versions, never whatever else is in `.venv`, and nothing is installed globally. The recipe is `packaging\whisp.spec`; the installer script is `packaging\whisp.iss`.
+The build runs PyInstaller from its own environment, `build\env`, which uv makes from `uv.lock` each time. So the app holds exactly the locked versions, never whatever else is in `.venv`, and nothing is installed globally. The recipe is `packaging\whisp.spec`; the installer script is `packaging\whisp.iss`. After building, the script checks that `Whisp.exe` starts, reports the right version and can start its speech helper process.
 
 ## Pull request checklist
 

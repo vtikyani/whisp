@@ -198,6 +198,10 @@ class FakeAsr(QObject):
 
     def __init__(self) -> None:
         super().__init__()
+        self.gpu = Gpu()
+        """What gpu_info() reports."""
+        self.gpu_info_threads: list[threading.Thread] = []
+        """The thread of every gpu_info() call."""
         self.gpu_runtime_installing = False
         self.gpu_install_requests = 0
         self.gpu_cancel_requests = 0
@@ -207,6 +211,10 @@ class FakeAsr(QObject):
         from whisp.core.types import EngineState, EngineStatus
 
         return EngineStatus(EngineState.READY, "fast-en", "cuda", "NVIDIA GeForce RTX 4070")
+
+    def gpu_info(self) -> Gpu:
+        self.gpu_info_threads.append(threading.current_thread())
+        return self.gpu
 
     def install_gpu_runtime(self) -> bool:
         self.gpu_install_requests += 1
@@ -337,9 +345,6 @@ class FakeAdapters(BridgeAdapters):
         stream = FakeStream(on_level)
         self.streams.append(stream)
         return stream
-
-    def detect_gpu(self) -> Gpu:
-        return Gpu()
 
     def model_catalog(self) -> tuple[Model, ...]:
         return CATALOG
@@ -746,7 +751,7 @@ def test_device_scan_failures_are_plain_messages(qtbot, bridge, adapters) -> Non
     assert call_and_wait(qtbot, bridge, events, "audio.devices") == {"error": "Windows couldn't list your microphones."}
 
 
-def test_models_list_describes_catalog_hardware_and_choice(qtbot, bridge) -> None:
+def test_models_list_describes_catalog_hardware_and_choice(qtbot, bridge, services) -> None:
     events = Events(bridge)
     data = call_and_wait(qtbot, bridge, events, "models.list")["ok"]
     fast, multi = data["models"]
@@ -755,6 +760,13 @@ def test_models_list_describes_catalog_hardware_and_choice(qtbot, bridge) -> Non
     assert multi["installed"] is False and multi["preferred_variant"] == "cpu"
     assert data["recommended"] == {"id": "fast-en", "variant": "gpu"}
     assert data["gpu"]["cuda_ready"] is True
+
+    # Without CUDA, the CPU versions are the ones to download.
+    services.asr.gpu = Gpu(cuda_ready=False, detail="Needs the GPU runtime pack.")
+    data = call_and_wait(qtbot, bridge, events, "models.list")["ok"]
+    assert data["models"][0]["preferred_variant"] == "cpu"
+    assert data["recommended"] == {"id": "fast-en", "variant": "cpu"}
+    assert data["gpu"]["cuda_ready"] is False
 
 
 def test_models_download_select_and_delete_rules(qtbot, bridge, services) -> None:
@@ -888,10 +900,21 @@ def test_a_failed_download_is_never_followed_by_its_last_progress(qtbot, bridge,
 
 def test_gpu_info_reports_download_size_and_progress_state(qtbot, bridge, services) -> None:
     events = Events(bridge)
+    services.asr.gpu = Gpu(cuda_ready=False, detail="Needs the GPU runtime pack.", runtime_download_size=1_700_000_000)
     services.asr.gpu_runtime_installing = True
     info = call_and_wait(qtbot, bridge, events, "gpu.info")["ok"]
     assert info["installing"] is True
-    assert "runtime_download_size" in info
+    assert info["cuda_ready"] is False
+    assert info["runtime_download_size"] == 1_700_000_000
+
+
+def test_gpu_facts_are_asked_off_the_gui_thread(qtbot, bridge, services) -> None:
+    # AsrService.gpu_info() can block for seconds: it may start the speech helper process to check CUDA.
+    events = Events(bridge)
+    call_and_wait(qtbot, bridge, events, "gpu.info")
+    call_and_wait(qtbot, bridge, events, "models.list")
+    assert len(services.asr.gpu_info_threads) == 2
+    assert threading.main_thread() not in services.asr.gpu_info_threads
 
 
 def test_style_preview_runs_every_style(bridge) -> None:

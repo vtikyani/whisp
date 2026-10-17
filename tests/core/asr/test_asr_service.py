@@ -1,4 +1,5 @@
-"""AsrService with a fake engine: ordering, priorities, coalescing, exactly one callback, reloads, shutdown."""
+"""AsrService with a fake engine: ordering, priorities, coalescing, exactly one callback, failures on the GPU and
+the CPU, reloads, shutdown."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from pytestqt.qtbot import QtBot
 
 from whisp.core.asr import service as service_module
 from whisp.core.asr.catalog import PARAKEET_V2, PARAKEET_V3, ModelInfo
-from whisp.core.asr.engine import EngineError, EngineSpec
+from whisp.core.asr.engine import EngineError, EngineLost, EngineSpec
 from whisp.core.asr.gpu import GpuInfo
 from whisp.core.asr.service import (
     MSG_CANCELLED,
@@ -32,6 +33,8 @@ from whisp.storage.settings import SettingsStore
 WAIT_MS = 10_000
 GPU_READY = GpuInfo(True, "NVIDIA Test GPU", 12000, True, "ready")
 GPU_MISSING = GpuInfo(False, None, None, False, "No NVIDIA graphics card found.")
+ENGINE_LOST = "Speech recognition stopped unexpectedly."
+"""What ``EngineLost`` says when the engine's process ended."""
 
 
 class FakeModels(QObject):
@@ -83,6 +86,8 @@ class Script:
     entered: threading.Event = field(default_factory=threading.Event)
     fail_next: int = 0
     """How many of the next transcriptions fail (``True`` counts as one)."""
+    lose_next: int = 0
+    """How many transcriptions after those end with ``EngineLost``, as when the engine's process ends."""
     preview_text: str = "preview"
     notice: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -108,6 +113,8 @@ class FakeEngine:
         self.variant = "gpu" if spec.use_cuda else ("cpu" if "cpu" in spec.folders else "gpu")
         self.notice = script.notice
         self.closed = False
+        self.labels: list[str] = []
+        """What this engine was asked to recognise, in order."""
 
     def transcribe(self, samples: np.ndarray, language: str) -> tuple[str, str | None]:
         script = self._script
@@ -115,15 +122,21 @@ class FakeEngine:
         kind = "preview" if label.startswith("p") else "seg"
         with script.lock:
             script.calls.append((kind, label, language))
+            self.labels.append(label)
             gate, script.gate = script.gate, None
             fail = script.fail_next > 0
             if fail:
                 script.fail_next -= 1
+            lost = not fail and script.lose_next > 0
+            if lost:
+                script.lose_next -= 1
         script.entered.set()
         if gate is not None:
             assert gate.wait(10)
         if fail:
             raise RuntimeError("CUDA error: an illegal memory access was encountered")
+        if lost:
+            raise EngineLost(ENGINE_LOST)
         if kind == "preview":
             return script.preview_text, language
         return f"text {label}", "en"
@@ -455,12 +468,23 @@ def test_a_failing_callback_does_not_stop_the_worker(qtbot: QtBot, make_service,
     assert results.items[0].index == 1
 
 
-def test_a_gpu_failure_moves_to_the_cpu_and_recognises_the_segment_again(
-    qtbot: QtBot, make_service, script: Script, results: Results
+# -- recognition failures ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("fail_next", "lose_next"), [(1, 0), (0, 1)], ids=["cuda-error", "helper-ended"])
+def test_a_first_gpu_failure_recognises_the_segment_again_on_the_gpu_in_a_new_engine(
+    qtbot: QtBot,
+    make_service,
+    script: Script,
+    results: Results,
+    caplog: pytest.LogCaptureFixture,
+    fail_next: int,
+    lose_next: int,
 ) -> None:
-    service, _ = make_service()
+    service, models = make_service()
     wait_ready(qtbot, service)
-    script.fail_next = 1
+    # A CUDA error, or the engine's helper ended while idle (from Task Manager, say) and the recognition finds it gone.
+    script.fail_next, script.lose_next = fail_next, lose_next
     service.submit(segment("a", 0), results.callback())
     service.submit(segment("a", 1), results.callback())
     qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
@@ -468,18 +492,73 @@ def test_a_gpu_failure_moves_to_the_cpu_and_recognises_the_segment_again(
     first, second = results.items
     assert (first.index, first.error, first.text) == (0, None, "text s0")  # the words that hit the failure survive
     assert second.error is None and second.text == "text s1"
-    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s1"]
-    assert script.engines[0].closed
-    assert [spec.use_cuda for spec in script.specs] == [True, False]
-    assert service.status.device == "cpu" and service.status.message == MSG_GPU_LOST
+    old, new = script.engines
+    assert (old.labels, new.labels) == (["s0"], ["s0", "s1"])
+    assert old.closed and not new.closed  # the failed engine was unloaded, which ends its helper...
+    assert [spec.use_cuda for spec in script.specs] == [True, True]  # ...and a new one loaded on the GPU
+    assert (service.status.device, service.status.message) == ("cuda", None)
+    assert models.retained["parakeet-tdt-0.6b-v2"] == 1
+    assert "switching to the CPU" not in caplog.text
 
 
-def test_a_segment_that_also_fails_on_the_cpu_is_answered_once_with_an_error(
+@pytest.mark.parametrize(
+    ("fail_next", "lose_next"), [(2, 0), (0, 2), (1, 1)], ids=["cuda-errors", "helpers-ended", "error-then-ended"]
+)
+def test_a_second_gpu_failure_in_a_row_moves_to_the_cpu_until_whisp_restarts(
+    qtbot: QtBot,
+    make_service,
+    script: Script,
+    results: Results,
+    caplog: pytest.LogCaptureFixture,
+    fail_next: int,
+    lose_next: int,
+) -> None:
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    script.fail_next, script.lose_next = fail_next, lose_next  # the GPU fails, then fails again in a new engine
+    service.submit(segment("a", 0), results.callback())
+    service.submit(segment("a", 1), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
+
+    first, second = results.items
+    assert (first.index, first.error, first.text) == (0, None, "text s0")
+    assert second.error is None and second.text == "text s1"
+    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s0", "s1"]
+    assert [spec.use_cuda for spec in script.specs] == [True, True, False]
+    assert [engine.closed for engine in script.engines] == [True, True, False]
+    assert (service.status.device, service.status.message) == ("cpu", MSG_GPU_LOST)
+    assert "switching to the CPU until Whisp restarts" in caplog.text
+
+    service.reload()  # the GPU stays given up
+    qtbot.waitUntil(lambda: len(script.engines) == 4 and service.status.state is EngineState.READY, timeout=WAIT_MS)
+    assert not script.specs[3].use_cuda and service.status.message == MSG_GPU_LOST
+
+
+def test_a_success_on_the_gpu_ends_a_run_of_gpu_failures(
+    qtbot: QtBot, make_service, script: Script, results: Results, caplog: pytest.LogCaptureFixture
+) -> None:
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    script.fail_next = 1
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    script.fail_next = 1  # a second failure, but the GPU worked in between: a first failure again
+    service.submit(segment("a", 1), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
+
+    assert [(r.error, r.text) for r in results.items] == [(None, "text s0"), (None, "text s1")]
+    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s1", "s1"]
+    assert [spec.use_cuda for spec in script.specs] == [True, True, True]
+    assert (service.status.device, service.status.message) == ("cuda", None)
+    assert "switching to the CPU" not in caplog.text
+
+
+def test_a_segment_that_fails_on_the_gpu_twice_and_on_the_cpu_is_answered_once_with_an_error(
     qtbot: QtBot, make_service, script: Script, results: Results
 ) -> None:
     service, _ = make_service()
     wait_ready(qtbot, service)
-    script.fail_next = 2
+    script.fail_next = 3
     service.submit(segment("a", 0), results.callback())
     service.submit(segment("a", 1), results.callback())
     qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
@@ -488,7 +567,8 @@ def test_a_segment_that_also_fails_on_the_cpu_is_answered_once_with_an_error(
     first, second = results.items
     assert first.error == MSG_RECOGNITION_FAILED and first.text == ""
     assert second.error is None and second.text == "text s1"
-    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s1"]  # one retry on the CPU, no more
+    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s0", "s1"]  # GPU, GPU again, CPU: no more
+    assert [spec.use_cuda for spec in script.specs] == [True, True, False]  # the CPU engine is kept
     assert Counter(results.keys()) == Counter({("a", 0): 1, ("a", 1): 1})
 
 
@@ -507,6 +587,284 @@ def test_a_failure_on_the_cpu_is_answered_without_a_retry(
     assert first.error == MSG_RECOGNITION_FAILED and second.text == "text s1"
     assert [label for _, label, _ in script.calls] == ["s0", "s1"]
     assert len(script.engines) == 1 and not script.engines[0].closed
+
+
+def test_a_preview_counts_on_the_gpu_like_a_segment_but_is_never_tried_again(
+    qtbot: QtBot, make_service, script: Script, results: Results
+) -> None:
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    script.fail_next = 1
+    service.submit_preview("a", preview_audio(1), results.preview("a"))
+    qtbot.waitUntil(lambda: service.status.state is EngineState.UNLOADED, timeout=WAIT_MS)
+    time.sleep(0.1)
+    assert [label for _, label, _ in script.calls] == ["p1"]  # not tried again
+    assert script.engines[0].closed and len(script.specs) == 1 and results.previews == []
+
+    service.submit_preview("a", preview_audio(2), results.preview("a"))  # a new engine on the GPU, which works...
+    qtbot.waitUntil(lambda: results.previews == [("a", "preview")], timeout=WAIT_MS)
+    script.fail_next = 1  # ...so this is a first failure again
+    service.submit_preview("a", preview_audio(3), results.preview("a"))
+    qtbot.waitUntil(lambda: service.status.state is EngineState.UNLOADED, timeout=WAIT_MS)
+    script.fail_next = 1  # and this the second in a row: the GPU is given up, and the segment goes to the CPU
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+
+    assert results.items[0].error is None and results.items[0].text == "text s0"
+    assert [label for _, label, _ in script.calls] == ["p1", "p2", "p3", "s0", "s0"]
+    assert [spec.use_cuda for spec in script.specs] == [True, True, True, False]
+    assert (service.status.device, service.status.message) == ("cpu", MSG_GPU_LOST)
+
+
+# -- the speech helper dying while it loads a model onto the GPU -------------------------------------------------
+
+
+def test_a_helper_that_dies_loading_onto_the_gpu_gives_up_the_gpu_at_once(
+    qtbot: QtBot, make_service, script: Script, results: Results, caplog: pytest.LogCaptureFixture
+) -> None:
+    script.load_error = EngineLost(ENGINE_LOST)  # a crash in the NVIDIA driver while the model loads
+    statuses = []
+    service, models = make_service(start=False)
+    service.status_changed.connect(statuses.append)
+    service.start()
+    wait_ready(qtbot, service)
+
+    assert [spec.use_cuda for spec in script.specs] == [True, False]  # loaded again on the CPU, at once
+    qtbot.waitUntil(lambda: len(statuses) >= 3, timeout=WAIT_MS)
+    assert [(s.state, s.device) for s in statuses] == [
+        (EngineState.LOADING, "cuda"),
+        (EngineState.LOADING, "cpu"),
+        (EngineState.READY, "cpu"),
+    ]
+    assert service.status.message == MSG_GPU_LOST
+    assert models.retained["parakeet-tdt-0.6b-v2"] == 1
+    assert "switching to the CPU until Whisp restarts" in caplog.text
+
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    assert results.items[0].error is None and results.items[0].text == "text s0"
+    assert len(script.specs) == 2  # the job used the engine already loaded on the CPU: nothing loaded again
+    (engine,) = script.engines
+    assert engine.labels == ["s0"] and not engine.closed
+    assert service.status.message == MSG_GPU_LOST
+
+
+def test_a_helper_that_dies_loading_onto_the_gpu_after_a_gpu_failure_moves_the_segment_to_the_cpu(
+    qtbot: QtBot, make_service, script: Script, results: Results
+) -> None:
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    script.fail_next = 1  # the GPU fails...
+    script.load_error = EngineLost(ENGINE_LOST)  # ...and the new helper dies loading the model onto it
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+
+    assert results.items[0].error is None and results.items[0].text == "text s0"
+    assert [label for _, label, _ in script.calls] == ["s0", "s0"]
+    assert [spec.use_cuda for spec in script.specs] == [True, True, False]
+    assert (service.status.device, service.status.message) == ("cpu", MSG_GPU_LOST)
+
+
+def test_with_the_gpu_forced_later_loads_go_straight_to_the_cpu_once_it_is_given_up(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore
+) -> None:
+    settings_store.update({"transcription": {"device": "gpu"}})
+    script.load_error = EngineLost(ENGINE_LOST)
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    assert [spec.use_cuda for spec in script.specs] == [True, False]
+
+    service.reload()  # no new helper dies loading onto the GPU first
+    qtbot.waitUntil(lambda: len(script.engines) == 2 and service.status.state is EngineState.READY, timeout=WAIT_MS)
+    assert [spec.use_cuda for spec in script.specs] == [True, False, False]
+    assert (service.status.device, service.status.message) == ("cpu", MSG_GPU_LOST)
+
+
+def test_a_helper_that_dies_loading_on_the_cpu_is_an_ordinary_load_failure(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore, results: Results
+) -> None:
+    settings_store.update({"transcription": {"device": "cpu"}})
+    script.load_error = EngineLost(ENGINE_LOST)
+    service, _ = make_service()
+    qtbot.waitUntil(lambda: service.status.state is EngineState.ERROR, timeout=WAIT_MS)
+    assert service.status.message == ENGINE_LOST
+    assert len(script.specs) == 1  # not loaded again
+
+    settings_store.update({"transcription": {"device": "auto"}})  # the GPU wasn't given up: it's used
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    assert results.items[0].error is None and results.items[0].text == "text s0"
+    assert script.specs[1].use_cuda
+    assert (service.status.device, service.status.message) == ("cuda", None)
+
+
+def test_a_helper_ended_by_shutdown_while_loading_onto_the_gpu_loads_nothing_more(
+    qtbot: QtBot, make_service, script: Script, caplog: pytest.LogCaptureFixture
+) -> None:
+    script.load_gate = threading.Event()
+    script.load_error = EngineLost(MSG_CLOSING)  # what the load raises once shutdown has ended the helper
+    service, models = make_service()
+    qtbot.waitUntil(lambda: len(script.specs) == 1, timeout=WAIT_MS)
+
+    service.shutdown()  # the worker is stuck in the load: shutdown waits briefly, then returns...
+    script.load_gate.set()  # ...and then the load fails, as when shutdown ends the speech helper
+    qtbot.waitUntil(lambda: service.status.state is EngineState.ERROR, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    assert [spec.use_cuda for spec in script.specs] == [True]  # not loaded again on the CPU
+    assert script.engines == [] and models.retained["parakeet-tdt-0.6b-v2"] == 0
+    assert "switching to the CPU" not in caplog.text
+
+
+# -- a lost engine (its process ended) --------------------------------------------------------------------------
+
+
+def test_a_lost_engine_on_the_cpu_is_replaced_and_the_segment_recognised_again(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore, results: Results
+) -> None:
+    settings_store.update({"transcription": {"device": "cpu"}})
+    service, models = make_service()
+    wait_ready(qtbot, service)
+    statuses = []
+    service.status_changed.connect(statuses.append)
+    script.lose_next = 1
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1 and len(statuses) >= 3, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    assert [(r.index, r.error, r.text) for r in results.items] == [(0, None, "text s0")]
+    assert results.threads == ["whisp-asr"]
+    assert len(script.specs) == 2 and not script.specs[1].use_cuda
+    first, second = script.engines
+    assert first.closed and not second.closed
+    assert (first.labels, second.labels) == (["s0"], ["s0"])  # the first engine was lost; the second answered
+    assert [s.state for s in statuses] == [EngineState.UNLOADED, EngineState.LOADING, EngineState.READY]
+    assert models.retained["parakeet-tdt-0.6b-v2"] == 1
+    assert service.status.message is None
+
+
+def test_a_segment_whose_engine_is_lost_three_times_is_answered_once_with_an_error(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore, results: Results
+) -> None:
+    settings_store.update({"transcription": {"device": "cpu"}})
+    service, models = make_service()
+    wait_ready(qtbot, service)
+    script.lose_next = 3
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    assert results.items[0].error == MSG_RECOGNITION_FAILED and results.items[0].text == ""
+    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s0"]  # three tries, no more
+    assert len(script.engines) == 3 and all(engine.closed for engine in script.engines)
+    assert service.status.state is EngineState.UNLOADED and models.retained["parakeet-tdt-0.6b-v2"] == 0
+
+    service.submit(segment("a", 1), results.callback())  # the next segment loads a new engine
+    qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
+    assert results.items[1].error is None and results.items[1].text == "text s1"
+    assert len(script.engines) == 4 and service.status.state is EngineState.READY
+    assert Counter(results.keys()) == Counter({("a", 0): 1, ("a", 1): 1})
+
+
+def test_a_segment_is_tried_at_most_three_times_whatever_the_reasons(
+    qtbot: QtBot, make_service, script: Script, results: Results
+) -> None:
+    service, _ = make_service()
+    wait_ready(qtbot, service)
+    script.fail_next = 2  # the GPU fails twice, so it's given up...
+    script.lose_next = 1  # ...and then the engine loaded on the CPU is lost
+    service.submit(segment("a", 0), results.callback())
+    service.submit(segment("a", 1), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    first, second = results.items
+    assert first.error == MSG_RECOGNITION_FAILED and second.error is None and second.text == "text s1"
+    assert [label for _, label, _ in script.calls] == ["s0", "s0", "s0", "s1"]
+    assert [spec.use_cuda for spec in script.specs] == [True, True, False, False]
+    assert Counter(results.keys()) == Counter({("a", 0): 1, ("a", 1): 1})
+
+
+def test_a_lost_engine_in_a_preview_is_unloaded_without_a_retry(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore, results: Results
+) -> None:
+    settings_store.update({"transcription": {"device": "cpu"}})
+    service, models = make_service()
+    wait_ready(qtbot, service)
+    script.lose_next = 1
+    service.submit_preview("a", preview_audio(1), results.preview("a"))
+    qtbot.waitUntil(lambda: service.status.state is EngineState.UNLOADED, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    assert script.engines[0].closed and models.retained["parakeet-tdt-0.6b-v2"] == 0
+    assert len(script.specs) == 1 and results.previews == []
+
+    service.submit(segment("a", 0), results.callback())
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    assert results.items[0].error is None and results.items[0].text == "text s0"
+    assert len(script.engines) == 2 and service.status.state is EngineState.READY
+    assert [kind for kind, _, _ in script.calls] == ["preview", "seg"]
+
+
+@pytest.mark.parametrize("device", ["auto", "cpu"], ids=["gpu", "cpu"])
+def test_a_lost_engine_while_closing_is_answered_without_loading_again(
+    qtbot: QtBot,
+    make_service,
+    script: Script,
+    settings_store: SettingsStore,
+    results: Results,
+    caplog: pytest.LogCaptureFixture,
+    device: str,
+) -> None:
+    settings_store.update({"transcription": {"device": device}})
+    service, models = make_service()
+    wait_ready(qtbot, service)
+    script.lose_next = 1
+    gate = block_worker(qtbot, service, script, results)
+
+    service.shutdown()  # the worker is stuck in a recognition: shutdown waits briefly, then returns...
+    assert results.items == []
+    gate.set()  # ...and then the engine's process ends under it, as when shutdown ends the speech helper
+    qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+    time.sleep(0.1)
+
+    assert [(r.session_id, r.error) for r in results.items] == [("busy", MSG_CLOSING)]
+    assert results.threads == ["whisp-asr"]
+    assert len(script.specs) == 1  # nothing was loaded again
+    assert script.engines[0].closed and models.retained["parakeet-tdt-0.6b-v2"] == 0
+    assert "switching to the CPU" not in caplog.text
+
+
+def test_a_segment_taken_up_as_whisp_closes_loads_nothing(
+    qtbot: QtBot, settings_store: SettingsStore, script: Script, results: Results, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "SHUTDOWN_WAIT_S", 0.5)
+    checking, release = threading.Event(), threading.Event()
+
+    def slow_gpu_check() -> GpuInfo:
+        checking.set()
+        assert release.wait(10)
+        return GPU_READY
+
+    models = FakeModels({})
+    service = AsrService(settings_store, models, engine_factory=script.factory, gpu_info=slow_gpu_check)
+    try:
+        service.start()
+        service.submit(segment("a", 0), results.callback())  # nothing installed yet: answered at once
+        qtbot.waitUntil(lambda: len(results.items) == 1, timeout=WAIT_MS)
+        models.installed["parakeet-tdt-0.6b-v2"] = {"gpu", "cpu"}
+        service.submit(segment("a", 1), results.callback())  # the worker takes it up and checks the GPU...
+        qtbot.waitUntil(checking.is_set, timeout=WAIT_MS)
+        service.shutdown()  # ...while Whisp starts closing
+        release.set()
+        qtbot.waitUntil(lambda: len(results.items) == 2, timeout=WAIT_MS)
+    finally:
+        release.set()
+        service.shutdown()
+
+    assert results.by_key()[("a", 1)].error == MSG_CLOSING
+    assert results.threads == ["whisp-asr", "whisp-asr"]
+    assert script.specs == []
 
 
 # -- reloading -------------------------------------------------------------------------------------------------------
@@ -604,6 +962,23 @@ def test_the_engine_notice_is_shown(qtbot: QtBot, make_service, script: Script) 
     service, _ = make_service()
     wait_ready(qtbot, service)
     assert service.status.message == script.notice
+
+
+# -- GPU info ----------------------------------------------------------------------------------------------------
+
+
+def test_gpu_info_answers_on_any_thread_even_while_the_worker_is_busy(
+    qtbot: QtBot, make_service, script: Script, results: Results
+) -> None:
+    service, _ = make_service(gpu=GPU_MISSING)
+    wait_ready(qtbot, service)
+    gate = block_worker(qtbot, service, script, results)
+    answers: list[GpuInfo] = []
+    asker = threading.Thread(target=lambda: answers.append(service.gpu_info()), name="window-task")
+    asker.start()
+    asker.join(WAIT_MS / 1000)
+    gate.set()
+    assert len(answers) == 1 and answers[0] is GPU_MISSING
 
 
 # -- idle unload -----------------------------------------------------------------------------------------------------

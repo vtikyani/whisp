@@ -10,7 +10,8 @@ Command line:
     --background    start hidden in the tray (how Windows starts Whisp at sign-in)
     --show          open the Whisp window (also what happens with no option)
     --version       print the version and exit
-    --diagnostics   print versions, GPU, speech engine and file locations, then exit
+    --diagnostics   print versions, GPU (checked in a speech helper process), speech engine and file
+                    locations, then exit
 
 The main window is created the first time it's needed and destroyed when it
 closes (its web view is the biggest memory user); Whisp keeps running in the
@@ -513,9 +514,19 @@ def _diagnose_versions() -> Iterator[str]:
 
 
 def _diagnose_gpu() -> Iterator[str]:
-    from whisp.core.asr.gpu import detect_gpu
+    # Asked the way the app asks: CUDA is checked in a speech helper process, never in this one.
+    # Starting a helper here also proves that it starts at all (the build's smoke test relies on this line).
+    from whisp.core.asr.helper import SpeechHelper
 
-    gpu = detect_gpu()
+    helper = SpeechHelper()
+    try:
+        started = time.perf_counter()
+        helper.ping()
+        start_ms = (time.perf_counter() - started) * 1000
+        gpu = helper.gpu_info()
+    finally:
+        helper.shutdown()
+    yield f"Speech helper started in {start_ms:.0f} ms"
     if not gpu.has_nvidia:
         yield "No NVIDIA GPU found; speech recognition runs on the CPU"
     else:

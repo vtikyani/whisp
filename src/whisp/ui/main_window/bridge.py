@@ -230,8 +230,12 @@ class BridgeAdapters:
     """Module-level functions the bridge uses, behind one seam.
 
     Everything the bridge needs that is not an ``AppServices`` member lives here,
-    imported on first use so the window opens without loading audio, GPU or
-    speech libraries. Tests and the render script pass a subclass.
+    imported on first use so the window opens without loading audio or speech
+    libraries. Tests and the render script pass a subclass.
+
+    GPU facts aren't here: they come from ``AppServices.asr.gpu_info()``, because
+    the CUDA check must never run in Whisp's own process (it runs in the speech
+    helper process, see ``core.asr.helper``).
     """
 
     def list_input_devices(self) -> list[AudioDevice]:
@@ -253,11 +257,6 @@ class BridgeAdapters:
         except AudioError as exc:
             raise BridgeError(str(exc)) from exc
         return stream
-
-    def detect_gpu(self) -> GpuInfo:
-        from whisp.core.asr.gpu import detect_gpu
-
-        return detect_gpu()
 
     def model_catalog(self) -> tuple[ModelInfo, ...]:
         from whisp.core.asr.catalog import CATALOG
@@ -770,8 +769,12 @@ class Bridge(QObject):
         self._queue_progress("llm.progress", model_id, payload)
 
     def _gpu_info(self) -> dict[str, Any]:
-        """Worker thread: GPU status plus whether the GPU runtime pack is downloading."""
-        return {**_gpu_json(self._adapters.detect_gpu()), "installing": self._services.asr.gpu_runtime_installing}
+        """Worker thread: GPU status plus whether the GPU runtime pack is downloading.
+
+        ``asr.gpu_info()`` can block for seconds the first time: the speech helper process may have to check CUDA.
+        """
+        asr = self._services.asr
+        return {**_gpu_json(asr.gpu_info()), "installing": asr.gpu_runtime_installing}
 
     def _on_gpu_progress(self, done: object, total: object) -> None:
         self._queue_progress("gpu.progress", "runtime", {"done": _as_int(done), "total": _as_int(total)})
@@ -1089,7 +1092,7 @@ class Bridge(QObject):
         manager = self._services.models
 
         def work() -> dict[str, Any]:
-            gpu = self._adapters.detect_gpu()
+            gpu = self._services.asr.gpu_info()  # blocking: see _gpu_info
             current = self._services.settings.current.transcription
             models = []
             for info in catalog:
