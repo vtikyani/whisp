@@ -37,7 +37,8 @@ checking the GPU, and ends it in ``shutdown``. Tests pass ``engine_factory``,
 ``gpu_info`` and ``gpu_refresh`` instead.
 
 Which files and device: with device ``auto``, the GPU (fp32) files on CUDA if
-the GPU check (``gpu_info``) says CUDA works and they're installed; otherwise
+the GPU check (``gpu_info``) says CUDA works and they're installed (a CrispASR model
+skips that check: its GPU variant carries its own CUDA libraries); otherwise
 the int8 ``cpu`` variant if installed; otherwise the fp32 files on the CPU.
 ``gpu`` and ``cpu`` force the device; the engine falls back to the CPU with an
 explanation if the GPU can't be used.
@@ -531,7 +532,9 @@ class AsrService(QObject):
         if device == "gpu" and not self._gpu_lost:
             use_cuda = True
         elif device == "auto" and "gpu" in installed and not self._gpu_lost:
-            use_cuda = self._gpu_info().cuda_ready
+            # A CrispASR model brings its own CUDA libraries, so the ONNX Runtime GPU check says nothing
+            # about it: the downloaded GPU variant is the choice, and the engine checks the card itself.
+            use_cuda = info.has_own_cuda or self._gpu_info().cuda_ready
         folders = {variant: self._models.model_path(model_id, variant) for variant in installed}
         return _Plan(info, folders, use_cuda)
 

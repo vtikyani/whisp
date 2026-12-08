@@ -38,6 +38,7 @@
 | Parakeet TDT 0.6B v2 (recommended) | English | 631 MB (CPU) or 2.3 GB (GPU) |
 | Parakeet TDT 0.6B v3 | 25 European languages, detected automatically | 639 MB (CPU) or 2.4 GB (GPU) |
 | Whisper Large v3 Turbo | 99 languages | 1.0 GB (CPU) or 1.5 GB (GPU) |
+| Cohere Transcribe 2 Nano | 14 languages, detected automatically | 481 MB (CPU) or 1.2 GB (GPU, with its own NVIDIA libraries) |
 
 Whisp uses your NVIDIA graphics card when it can, and your processor otherwise.
 
@@ -121,7 +122,7 @@ What you say never leaves your PC, unless you choose an AI server on another com
 | Settings, dictionary and snippets | `%APPDATA%\Whisp` |
 | Dictation history | `%LOCALAPPDATA%\Whisp\history.db` |
 | Speech and AI models | `%LOCALAPPDATA%\Whisp\models` |
-| GPU runtime pack and the built-in AI server | `%LOCALAPPDATA%\Whisp\runtime` |
+| GPU runtime pack, Cohere's GPU libraries and the built-in AI server | `%LOCALAPPDATA%\Whisp\runtime` |
 | Logs | `%LOCALAPPDATA%\Whisp\logs` |
 
 - History is kept for 30 days by default. You can change that, clear it, or turn it off. With history off, Whisp keeps only word counts, timings and app names for your stats, and offers to delete what was saved before. Deleted entries are overwritten on disk.
@@ -132,7 +133,7 @@ What you say never leaves your PC, unless you choose an AI server on another com
 - The built-in AI server only listens on your own PC and needs a new random key each time it starts, so web pages and other people's accounts can't use it.
 - ONNX Runtime's usage telemetry is switched off.
 
-**When Whisp goes online:** only to download what you ask for. That's speech models and AI models (from Hugging Face), the GPU runtime pack (NVIDIA's packages from PyPI) and the built-in AI server (llama.cpp from GitHub). Every file is pinned to an exact version and checked before use. Secure connections trust the certificates Windows trusts, so downloads work on company networks too. There's no telemetry, no account and no automatic update check.
+**When Whisp goes online:** only to download what you ask for. That's speech models and AI models (from Hugging Face), the GPU runtime pack (NVIDIA's packages from PyPI), the GPU libraries of Cohere Transcribe 2 Nano (CrispASR's CUDA build from GitHub) and the built-in AI server (llama.cpp from GitHub). Every file is pinned to an exact version and checked before use. Secure connections trust the certificates Windows trusts, so downloads work on company networks too. There's no telemetry, no account and no automatic update check.
 
 **AI polish with your own server:** if you choose Ollama or an OpenAI-compatible server, Whisp sends your dictated text to that server to polish it. If the server runs on another computer or in the cloud, your text goes there.
 
@@ -144,6 +145,7 @@ Uninstalling asks before it deletes any of these folders.
 |---|---|---|
 | Parakeet TDT 0.6B v2 and v3, by NVIDIA | Speech recognition | CC BY 4.0 |
 | Whisper Large v3 Turbo, by OpenAI | Speech recognition | MIT |
+| Cohere Transcribe 2 Nano, by Cohere (run with CrispASR) | Speech recognition | Apache 2.0 |
 | Qwen3.5 4B and 2B, by the Qwen team (Alibaba Cloud) | AI polish | Apache 2.0 |
 | Gemma 4 E4B, by Google | AI polish | Apache 2.0 |
 | Silero VAD (included with Whisp) | Telling speech from silence | MIT |

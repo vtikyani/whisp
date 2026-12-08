@@ -192,6 +192,7 @@ def detection(monkeypatch: pytest.MonkeyPatch):
 def test_ready(detection) -> None:
     info = detection(hardware_with(NVIDIA))
     assert info == gpu.GpuInfo(True, "NVIDIA GeForce RTX 4070", 12282, True, "NVIDIA GeForce RTX 4070 · ready")
+    assert info.driver_major == 617  # carried for models with their own CUDA libraries
 
 
 def test_no_nvidia_card(detection) -> None:

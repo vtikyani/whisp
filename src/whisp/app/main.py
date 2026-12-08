@@ -499,6 +499,7 @@ def _diagnose_versions() -> Iterator[str]:
     for name, distributions in (
         ("ONNX Runtime", ("onnxruntime-gpu", "onnxruntime")),
         ("onnx-asr", ("onnx-asr",)),
+        ("CrispASR", ("crispasr",)),
         ("NumPy", ("numpy",)),
         ("sounddevice", ("sounddevice",)),
         ("HTTPX", ("httpx",)),

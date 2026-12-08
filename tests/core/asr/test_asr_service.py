@@ -16,7 +16,7 @@ from PySide6.QtCore import QObject, Signal
 from pytestqt.qtbot import QtBot
 
 from whisp.core.asr import service as service_module
-from whisp.core.asr.catalog import PARAKEET_V2, PARAKEET_V3, ModelInfo
+from whisp.core.asr.catalog import COHERE_NANO, PARAKEET_V2, PARAKEET_V3, ModelInfo
 from whisp.core.asr.engine import EngineError, EngineLost, EngineSpec
 from whisp.core.asr.gpu import GpuInfo
 from whisp.core.asr.service import (
@@ -271,6 +271,31 @@ def test_device_and_variant_choice(
     service, _ = make_service({"parakeet-tdt-0.6b-v2": installed}, gpu=gpu)
     wait_ready(qtbot, service)
     spec = script.specs[0]
+    assert spec.use_cuda is use_cuda
+    assert set(spec.folders) == installed
+
+
+@pytest.mark.parametrize(
+    ("device", "installed", "gpu", "use_cuda"),
+    [
+        # Nano brings its own CUDA libraries, so the ONNX Runtime GPU check says nothing about it.
+        ("auto", {"gpu", "cpu"}, GPU_MISSING, True),
+        ("auto", {"gpu"}, GPU_MISSING, True),
+        ("auto", {"cpu"}, GPU_READY, False),
+        ("cpu", {"gpu", "cpu"}, GPU_READY, False),
+        ("gpu", {"cpu"}, GPU_MISSING, True),
+    ],
+)
+def test_a_model_with_its_own_cuda_libraries_ignores_the_onnx_runtime_gpu_check(
+    qtbot: QtBot, make_service, script: Script, settings_store: SettingsStore, device, installed, gpu, use_cuda
+) -> None:
+    settings_store.update({"transcription": {"device": device, "model_id": COHERE_NANO.id}})
+    service, models = make_service({COHERE_NANO.id: installed}, gpu=gpu, start=False)
+    models.catalog[COHERE_NANO.id] = COHERE_NANO
+    service.start()
+    wait_ready(qtbot, service, COHERE_NANO.id)
+    spec = script.specs[0]
+    assert spec.model is COHERE_NANO
     assert spec.use_cuda is use_cuda
     assert set(spec.folders) == installed
 

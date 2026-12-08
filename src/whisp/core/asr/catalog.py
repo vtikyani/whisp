@@ -6,7 +6,8 @@ hash computed from the downloaded file for small ones). Downloads are checked
 against these values, so what runs on a user's machine is exactly what was
 tested.
 
-Each model comes in two variants:
+Models run on one of two runtimes (``ModelInfo.runtime``): ONNX Runtime through onnx-asr (Parakeet,
+Whisper) or CrispASR, a ggml runtime (Cohere Transcribe 2 Nano). Each model comes in two variants:
 
 ``gpu``
     Full-precision weights for NVIDIA GPUs: fp32 for Parakeet, fp16 for Whisper
@@ -15,11 +16,20 @@ Each model comes in two variants:
 ``cpu``
     Weights quantized to int8: about a quarter of the download and much faster
     on a CPU, at a tiny cost in accuracy.
+
+Cohere Transcribe 2 Nano is one GGUF file (8-bit, ``q8_0``) in both variants: the ``gpu`` variant adds the
+CrispASR CUDA libraries (``crispasr_runtime.CUDA_PACK``), the ``cpu`` variant runs on the CPU build that ships
+with Whisp.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from whisp.core.asr.crispasr_runtime import CUDA_PACK, RuntimePack
+
+RUNTIME_ONNX = "onnx"
+RUNTIME_CRISPASR = "crispasr"
 
 
 @dataclass(frozen=True)
@@ -36,13 +46,16 @@ class ModelVariant:
     key: str
     """``"gpu"`` or ``"cpu"``."""
     quantization: str | None
-    """Passed to onnx-asr to pick the weight files: ``None`` (fp32) or e.g. ``"int8"``."""
+    """Passed to onnx-asr to pick the weight files: ``None`` (fp32) or e.g. ``"int8"``. For a CrispASR model it
+    only names the GGUF's quantization (``"q8_0"``)."""
     files: tuple[ModelFile, ...]
+    runtime_pack: RuntimePack | None = None
+    """Native libraries downloaded with the files (CrispASR's CUDA build); None when none are needed."""
 
     @property
     def size(self) -> int:
-        """Total download size in bytes."""
-        return sum(f.size for f in self.files)
+        """Total download size in bytes, the runtime pack included."""
+        return sum(f.size for f in self.files) + (self.runtime_pack.size if self.runtime_pack else 0)
 
 
 @dataclass(frozen=True)
@@ -50,7 +63,7 @@ class ModelInfo:
     id: str
     """Stable id used in settings."""
     onnx_asr_name: str
-    """onnx-asr model name or type, which selects the model implementation."""
+    """onnx-asr model name or type, which selects the model implementation (empty for a CrispASR model)."""
     name: str
     """Display name."""
     description: str
@@ -70,6 +83,8 @@ class ModelInfo:
     recommended: bool
     attribution: str = ""
     """Credit line for the About page, as the model's licence asks."""
+    runtime: str = RUNTIME_ONNX
+    """``RUNTIME_ONNX`` or ``RUNTIME_CRISPASR``: which engine runs the model."""
 
     def variant(self, key: str) -> ModelVariant:
         """The variant called ``key``. Raises ``KeyError`` if this model doesn't have it."""
@@ -81,6 +96,11 @@ class ModelInfo:
     @property
     def multilingual(self) -> bool:
         return len(self.languages) > 1
+
+    @property
+    def has_own_cuda(self) -> bool:
+        """True if a variant carries its own CUDA libraries, so the ONNX Runtime GPU check doesn't apply to it."""
+        return any(v.runtime_pack is not None for v in self.variants)
 
 
 CC_BY_4 = "CC-BY-4.0"
@@ -283,7 +303,42 @@ WHISPER_TURBO = ModelInfo(
     ),
 )
 
-CATALOG: tuple[ModelInfo, ...] = (PARAKEET_V2, PARAKEET_V3, WHISPER_TURBO)
+_NANO_GGUF = ModelFile(
+    "cohere-transcribe-2-nano-q8_0.gguf",
+    504498240,
+    "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+)
+
+COHERE_NANO = ModelInfo(
+    id="cohere-transcribe-2.0-nano",
+    onnx_asr_name="",
+    name="Cohere Transcribe 2 Nano",
+    description="Cohere's compact model for 14 languages. It works out which one you're speaking.",
+    languages=_codes("en ar de el es fr it ja ko nl pl pt vi zh"),
+    # Measured through this engine on 121 voice notes (median 9.1 s, longest 107 s) on a 6-core 1.8 GHz Core
+    # i5-9400T with 3 threads: 0.85 s median per note, 11 times faster than real time overall, and 0.14% word
+    # error against Cohere's own MLX 8-bit build (normalised text). The ratings put those numbers on a 1-5 scale.
+    accuracy=4,
+    speed=3,
+    license="Apache-2.0",
+    license_url="https://www.apache.org/licenses/LICENSE-2.0",
+    repo_id="cstr/cohere-transcribe-2.0-nano-GGUF",
+    revision="9a191d6b52e9f34aeb69411cb801c0ec4931f857",
+    variants=(
+        ModelVariant(key="gpu", quantization="q8_0", files=(_NANO_GGUF,), runtime_pack=CUDA_PACK),
+        ModelVariant(key="cpu", quantization="q8_0", files=(_NANO_GGUF,)),
+    ),
+    recommended=False,
+    attribution=(
+        "Cohere Transcribe 2 Nano by Cohere and Cohere Labs (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), "
+        "licensed under the Apache License 2.0. GGUF conversion by cstr (huggingface.co/cstr/cohere-transcribe-2.0-"
+        "nano-GGUF), run with CrispASR (github.com/CrispStrobe/CrispASR, MIT License). "
+        "Whisp uses the converted model without changes."
+    ),
+    runtime=RUNTIME_CRISPASR,
+)
+
+CATALOG: tuple[ModelInfo, ...] = (PARAKEET_V2, PARAKEET_V3, WHISPER_TURBO, COHERE_NANO)
 
 
 def get_model(model_id: str) -> ModelInfo:
