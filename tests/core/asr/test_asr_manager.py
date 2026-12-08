@@ -326,9 +326,11 @@ def test_a_failed_pack_download_leaves_the_variant_not_installed(qtbot: QtBot, w
     file_server.fail[pack.wheel.url.removeprefix(file_server.base_url)] = [404]
 
     manager.download("tiny", "gpu")
+    # The failure signal is queued, so it can land after is_downloading goes false: wait for the signal itself.
+    qtbot.waitUntil(lambda: bool(failures), timeout=WAIT_MS)
     qtbot.waitUntil(lambda: not manager.is_downloading("tiny"), timeout=WAIT_MS)
 
-    assert failures and failures[0][0] == "tiny"
+    assert failures[0][0] == "tiny"
     assert not manager.is_installed("tiny", "gpu")
 
 
