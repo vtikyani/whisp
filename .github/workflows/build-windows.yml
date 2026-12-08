@@ -2,8 +2,11 @@ name: Build Windows installer
 
 # Builds the installer from the checked-out ref and keeps it as a workflow artifact for 14 days.
 # It publishes nothing: no release, no tag. Start it from the Actions tab (Run workflow).
+# It also runs on pushes to cohere-nano, because a manual-only workflow can't start until it is on main.
 on:
   workflow_dispatch:
+  push:
+    branches: [cohere-nano]
 
 permissions:
   contents: read
