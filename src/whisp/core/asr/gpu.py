@@ -91,6 +91,8 @@ class GpuInfo:
     """Plain-language explanation for the UI."""
     runtime_download_size: int = 0
     """Bytes ``install_cuda_runtime`` would download to enable the GPU; 0 when it isn't needed or wouldn't help."""
+    driver_major: int = field(default=0, compare=False)
+    """Major version of the NVIDIA driver, 0 when it isn't known (no card, or the driver doesn't answer)."""
 
 
 @dataclass(frozen=True)
@@ -515,10 +517,14 @@ def _precheck(hw: hardware.Hardware) -> GpuInfo | hardware.NvidiaInfo:
         return GpuInfo(True, adapter.name, adapter.vram_mb or None, False, MSG_DRIVER_BROKEN)
     name, vram = nvidia.name, nvidia.vram_total_mb
     if nvidia.driver_major < MIN_DRIVER_MAJOR:
-        return GpuInfo(True, name, vram, False, MSG_DRIVER_OLD.format(minimum=MIN_DRIVER_MAJOR))
+        return GpuInfo(
+            True, name, vram, False, MSG_DRIVER_OLD.format(minimum=MIN_DRIVER_MAJOR), driver_major=nvidia.driver_major
+        )
     if _library_source() is None:
         size = runtime_download_size()
-        return GpuInfo(True, name, vram, False, MSG_NEEDS_RUNTIME.format(size=format_size(size)), size)
+        return GpuInfo(
+            True, name, vram, False, MSG_NEEDS_RUNTIME.format(size=format_size(size)), size, nvidia.driver_major
+        )
     return nvidia
 
 
@@ -528,11 +534,11 @@ def _detect() -> GpuInfo:
         return answer
     name, vram = answer.name, answer.vram_total_mb
     if not prepare_cuda():
-        return GpuInfo(True, name, vram, False, MSG_GPU_FAILED)
+        return GpuInfo(True, name, vram, False, MSG_GPU_FAILED, driver_major=answer.driver_major)
     problem = _probe_cuda()
     if problem is not None:
-        return GpuInfo(True, name, vram, False, problem)
-    return GpuInfo(True, name, vram, True, MSG_READY.format(name=name))
+        return GpuInfo(True, name, vram, False, problem, driver_major=answer.driver_major)
+    return GpuInfo(True, name, vram, True, MSG_READY.format(name=name), driver_major=answer.driver_major)
 
 
 def _probe_cuda() -> str | None:
@@ -657,6 +663,11 @@ def _check_runtime_space(staging: Path, wheels_dir: Path) -> None:
         log.warning("Not enough disk space for the GPU runtime: %d bytes free, %d needed", free, needed)
         drive = wheels_dir.drive or str(wheels_dir.anchor)
         raise DownloadError(MSG_NO_SPACE.format(amount=format_size(needed - free), drive=drive))
+
+
+def extract_wheel_dlls(wheel_path: Path, wheel: RuntimeWheel, staging: Path, cancel: threading.Event) -> None:
+    """Keep only ``wheel.dlls`` from the downloaded ``wheel_path``, verified, in ``staging``. For other DLL packs."""
+    _extract_dlls(wheel_path, wheel, staging, cancel)
 
 
 def _extract_dlls(wheel_path: Path, wheel: RuntimeWheel, staging: Path, cancel: threading.Event) -> None:

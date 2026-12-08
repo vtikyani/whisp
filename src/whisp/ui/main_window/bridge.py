@@ -133,6 +133,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal, Slot, qVersion
 from PySide6.QtGui import QDesktopServices
 
 from whisp import APP_NAME, __version__
+from whisp.core.asr.crispasr_runtime import nvidia_driver_ok
 from whisp.storage.paths import app_paths, resource_path
 from whisp.storage.settings import SECTIONS, Settings
 
@@ -205,6 +206,7 @@ RUNTIME_LIBRARIES = (
     ("PySide6-Essentials", "Qt for Python (PySide6)", "LGPL-3.0", "https://www.qt.io/qt-for-python"),
     ("onnxruntime-gpu", "ONNX Runtime", "MIT", "https://onnxruntime.ai"),
     ("onnx-asr", "onnx-asr", "MIT", "https://github.com/istupakov/onnx-asr"),
+    ("crispasr", "CrispASR", "MIT", "https://github.com/CrispStrobe/CrispASR"),
     ("numpy", "NumPy", "BSD-3-Clause", "https://numpy.org"),
     ("sounddevice", "python-sounddevice", "MIT", "https://github.com/spatialaudio/python-sounddevice"),
     ("pydantic", "Pydantic", "MIT", "https://docs.pydantic.dev"),
@@ -1100,7 +1102,7 @@ class Bridge(QObject):
                     {
                         "key": v.key,
                         "quantization": v.quantization,
-                        "size": sum(f.size for f in v.files),
+                        "size": v.size,
                         "installed": bool(manager.is_installed(info.id, v.key)),
                     }
                     for v in info.variants
@@ -1149,7 +1151,7 @@ class Bridge(QObject):
             variant = _preferred_variant(info, self._services.settings.current.transcription.device, None)
         if variant not in keys:
             raise BridgeError("That version of the model isn't available.")
-        size = next(sum(f.size for f in v.files) for v in info.variants if v.key == variant)
+        size = next(v.size for v in info.variants if v.key == variant)
         self._model_progress[info.id] = {"done": 0, "total": size}
         self._services.models.download(info.id, variant)
 
@@ -1445,7 +1447,11 @@ def _gpu_json(gpu: GpuInfo) -> dict[str, Any]:
 def _preferred_variant(info: ModelInfo, device: str, gpu: GpuInfo | None) -> str:
     """The variant to download for the user's device setting (``auto`` follows the GPU check)."""
     keys = [v.key for v in info.variants]
-    wants_gpu = device == "gpu" or (device == "auto" and gpu is not None and gpu.cuda_ready)
+    # A model with its own CUDA libraries (Cohere Nano) needs only an NVIDIA card whose driver is new enough.
+    gpu_ready = gpu is not None and (
+        gpu.has_nvidia and nvidia_driver_ok(gpu.driver_major) if info.has_own_cuda else gpu.cuda_ready
+    )
+    wants_gpu = device == "gpu" or (device == "auto" and gpu_ready)
     if wants_gpu and "gpu" in keys:
         return "gpu"
     if "cpu" in keys:

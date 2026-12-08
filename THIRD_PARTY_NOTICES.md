@@ -24,6 +24,7 @@ In the installed app folder (by default `%LOCALAPPDATA%\Programs\Whisp`):
 | `licenses\LGPL-3.0.txt`, `licenses\GPL-3.0.txt` | The GNU licences Qt and PySide6 are used under |
 | `licenses\Python.txt` | Python's licence, including the libraries in Python's Windows build |
 | `licenses\ONNX-Runtime.txt`, `licenses\ONNX-Runtime-ThirdPartyNotices.txt` | ONNX Runtime's licence and the notices of the code it includes |
+| `licenses\CrispASR.txt`, `licenses\CrispASR-ThirdPartyNotices.txt` | CrispASR's licence (MIT) and the notices of the code it includes (ggml and others) |
 | `_internal\<package>.dist-info\licenses\` | The licence of each bundled Python package |
 | `_internal\whisp\assets\` and `_internal\whisp\ui\main_window\web\vendor\` | The licences of the font, the voice detection model and the web UI libraries |
 
@@ -84,6 +85,7 @@ can also run Whisp from its source code with any compatible PySide6 (see
 |---|---|---|---|
 | ONNX Runtime (onnxruntime-gpu) | 1.31.0 | MIT | Copyright (c) Microsoft Corporation |
 | onnx-asr | 0.12.0 | MIT | Copyright (c) 2025 Ilya Stupakov |
+| CrispASR (crispasr) | 0.8.57 | MIT | Copyright (c) 2023-2026 The ggml authors |
 | NumPy | 2.5.4 | BSD-3-Clause | Copyright (c) 2005-2025, NumPy Developers |
 | python-sounddevice | 0.5.6 | MIT | Copyright (c) 2015-2025 Matthias Geier |
 | cffi (its `_cffi_backend` module) | 2.1.1 | MIT-0 | The cffi authors |
@@ -106,6 +108,11 @@ Some of these packages include further libraries:
   `licenses\ONNX-Runtime-ThirdPartyNotices.txt`. Its GPU support is the
   `onnxruntime_providers_cuda.dll` that ships with it; the NVIDIA libraries
   that DLL needs are not part of Whisp (see the GPU runtime pack below).
+* **CrispASR** is the runtime for Cohere Transcribe 2 Nano: `crispasr.dll` and
+  the ggml libraries it loads (`ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`),
+  the CPU build from the `crispasr` wheel on PyPI. It includes ggml (MIT) and
+  other code; their notices are in `licenses\CrispASR-ThirdPartyNotices.txt`.
+  Its source: <https://github.com/CrispStrobe/CrispASR>.
 * **NumPy** includes OpenBLAS (BSD-3-Clause), LAPACK (BSD-3-Clause-Open-MPI)
   and the GCC runtime library (GPL-3.0-or-later WITH GCC-exception-3.1).
   Details are in NumPy's `LICENSE.txt`.
@@ -152,8 +159,10 @@ their own licences apply.
 | Parakeet TDT 0.6B v2 | CC-BY-4.0 | Parakeet TDT 0.6B v2 by NVIDIA (huggingface.co/nvidia/parakeet-tdt-0.6b-v2), licensed under CC BY 4.0. Converted to ONNX by Ilya Stupakov (huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx). Whisp uses the converted model without changes. |
 | Parakeet TDT 0.6B v3 | CC-BY-4.0 | Parakeet TDT 0.6B v3 by NVIDIA (huggingface.co/nvidia/parakeet-tdt-0.6b-v3), licensed under CC BY 4.0. Converted to ONNX by Ilya Stupakov (huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx). Whisp uses the converted model without changes. |
 | Whisper Large v3 Turbo | MIT | Whisper Large v3 Turbo by OpenAI (github.com/openai/whisper), licensed under the MIT License. ONNX conversion by the ONNX Community (huggingface.co/onnx-community/whisper-large-v3-turbo). |
+| Cohere Transcribe 2 Nano | Apache-2.0 | Cohere Transcribe 2 Nano by Cohere and Cohere Labs (huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), licensed under the Apache License 2.0. GGUF conversion by cstr (huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF), run with CrispASR (github.com/CrispStrobe/CrispASR, MIT License). Whisp uses the converted model without changes. |
 
 CC BY 4.0: <https://creativecommons.org/licenses/by/4.0/>
+Apache License 2.0: <https://www.apache.org/licenses/LICENSE-2.0>
 
 ### AI polish models (optional)
 
@@ -196,3 +205,17 @@ Copyright NVIDIA Corporation. They are licensed under NVIDIA's terms: the
 NVIDIA CUDA Toolkit End User License Agreement and, for cuDNN, the NVIDIA
 Software License Agreement with its cuDNN supplement. Each package's page on
 PyPI links to its licence.
+
+### Cohere GPU libraries (optional, NVIDIA graphics cards only)
+
+Cohere Transcribe 2 Nano runs on your graphics card with CrispASR's CUDA build.
+When you download the GPU version of the model (Settings → Speech model),
+Whisp also downloads CrispASR's `+cuda` wheel for Windows from its GitHub
+release (0.8 GB, version 0.8.57), checks it and keeps only these DLLs:
+
+| File | What it is |
+|---|---|
+| `crispasr.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-cuda.dll` | CrispASR and ggml, MIT License, copyright The ggml authors. The licence and notices are in `licenses\CrispASR*.txt`. |
+| `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll` | NVIDIA CUDA 12.8 runtime and cuBLAS, copyright NVIDIA Corporation, under the NVIDIA CUDA Toolkit End User License Agreement. |
+
+They stay in `%LOCALAPPDATA%\Whisp\runtime\crispasr-cuda` and go away when you delete the model.

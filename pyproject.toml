@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12,<3.14"
 authors = [{ name = "Whisp contributors" }]
-keywords = ["dictation", "speech-to-text", "voice typing", "whisper", "parakeet", "windows", "offline"]
+keywords = ["dictation", "speech-to-text", "voice typing", "whisper", "parakeet", "cohere", "windows", "offline"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Win32 (MS Windows)",
@@ -28,6 +28,9 @@ dependencies = [
     "sounddevice>=0.5.2",
     "onnxruntime-gpu>=1.31",
     "onnx-asr>=0.12",
+    # CrispASR's Python bindings and its CPU build (a Windows wheel with the native DLLs). The GPU build is a
+    # separate download; keep the version in step with CRISPASR_VERSION in src/whisp/core/asr/crispasr_runtime.py.
+    "crispasr==0.8.57",
     "pydantic>=2.10",
     "httpx>=0.28",
 ]

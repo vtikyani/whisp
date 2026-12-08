@@ -429,10 +429,17 @@ class SpeechHelper:
         with self._lock:
             known = self._gpu
         if known is not None and known.has_nvidia:
-            return GpuInfo(True, known.name, known.vram_mb, False, gpu.MSG_GPU_FAILED)
+            return GpuInfo(True, known.name, known.vram_mb, False, gpu.MSG_GPU_FAILED, driver_major=known.driver_major)
         hw = hardware.detect()
         if hw.nvidia is not None:
-            return GpuInfo(True, hw.nvidia.name, hw.nvidia.vram_total_mb, False, gpu.MSG_GPU_FAILED)
+            return GpuInfo(
+                True,
+                hw.nvidia.name,
+                hw.nvidia.vram_total_mb,
+                False,
+                gpu.MSG_GPU_FAILED,
+                driver_major=hw.nvidia.driver_major,
+            )
         adapter = next((a for a in hw.gpus if a.vendor == "nvidia"), None)
         if adapter is not None:
             return GpuInfo(True, adapter.name, adapter.vram_mb or None, False, gpu.MSG_GPU_FAILED)
@@ -984,7 +991,9 @@ class _Server:
             return ("engine_error", MSG_LOAD_FAILED)
         self._engine = engine
         info = None
-        if spec.use_cuda and "gpu" in spec.folders:
+        # A model with its own CUDA libraries (Cohere Nano) says nothing about ONNX Runtime's, and loading those
+        # next to its CUDA context would cost time and graphics memory for an answer nobody needs.
+        if spec.use_cuda and "gpu" in spec.folders and not spec.model.has_own_cuda:
             try:
                 info = self._options.gpu_check(False)
             except Exception:

@@ -1,0 +1,46 @@
+name: Build Windows installer
+
+# Builds the installer from the checked-out ref and keeps it as a workflow artifact for 14 days.
+# It publishes nothing: no release, no tag. Start it from the Actions tab (Run workflow).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Installer (Windows, Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v5
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # scripts/build.ps1 looks for ISCC.exe on PATH and in Inno Setup's usual folders.
+      - name: Install Inno Setup 6 if the runner lacks it
+        shell: pwsh
+        run: |
+          $found = (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -or
+            (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -or
+            (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not $found) { choco install innosetup --no-progress -y }
+
+      - name: Build the app and the installer
+        shell: pwsh
+        run: .\scripts\build.ps1 -Installer
+
+      - name: Keep the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Whisp-Setup
+          path: dist/Whisp-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 14

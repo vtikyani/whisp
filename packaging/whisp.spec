@@ -11,6 +11,9 @@
 # * Qt (PySide6) with Qt WebEngine: its helper process, resources and locales.
 #   Qt modules Whisp never imports are left out.
 # * ONNX Runtime with all of its own DLLs, including the CUDA provider.
+# * CrispASR's CPU build (crispasr.dll and the ggml DLLs, from the crispasr wheel) for Cohere Transcribe 2
+#   Nano. Its CUDA build is NOT bundled: it is a 0.8 GB download that comes with the model's GPU variant
+#   (src/whisp/core/asr/crispasr_runtime.py).
 # * NOT the NVIDIA CUDA/cuDNN libraries. They take 1.6 GB on disk, so packaged
 #   builds download them on demand as the "GPU runtime pack"
 #   (src/whisp/core/asr/gpu.py). The llama.cpp server for AI polish is also
@@ -28,7 +31,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, copy_metadata, get_package_paths
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, copy_metadata, get_package_paths
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo,
     StringFileInfo,
@@ -68,11 +71,15 @@ datas = [
 ]
 # onnx-asr reads its feature-extraction models and filter banks with importlib.resources.
 datas += collect_data_files("onnx_asr")
+# crispasr loads its DLLs with ctypes from its own folder, so they must land in _internal\crispasr.
+binaries = collect_dynamic_libs("crispasr")
+datas += collect_data_files("crispasr", excludes=["**/*.c", "**/*.dll"])  # the DLLs are binaries (above)
 
 # Package metadata (and with it each package's licence files). onnx-asr reads its own
 # version at import time; Whisp's diagnostics and About page read the others.
 RUNTIME_DISTRIBUTIONS = (
     "onnx-asr",
+    "crispasr",
     "onnxruntime-gpu",
     "numpy",
     "sounddevice",
@@ -188,6 +195,7 @@ EXCLUDES = [
 a = Analysis(
     [str(PACKAGE / "__main__.py")],
     pathex=[str(ROOT / "src")],
+    binaries=binaries,
     datas=datas,
     excludes=EXCLUDES,
     # Runs before PyInstaller's own runtime hooks, so a speech helper launch (Whisp.exe --multiprocessing-fork)
@@ -329,6 +337,8 @@ _notices = {
     "licenses/Python.txt": _python_licence(),
     "licenses/ONNX-Runtime.txt": _ort_dir / "LICENSE",
     "licenses/ONNX-Runtime-ThirdPartyNotices.txt": _ort_dir / "ThirdPartyNotices.txt",
+    "licenses/CrispASR.txt": PACKAGING / "licenses" / "CrispASR.txt",
+    "licenses/CrispASR-ThirdPartyNotices.txt": PACKAGING / "licenses" / "CrispASR-ThirdPartyNotices.txt",
 }
 _app_dir = Path(DISTPATH) / APP_NAME
 for _target, _source in _notices.items():

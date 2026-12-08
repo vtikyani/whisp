@@ -43,7 +43,9 @@ src/whisp/
       downloads.py       resumable, verified HTTP downloads with progress
       manager.py         ModelManager: install / delete / locate models
       gpu.py             GPU detection and NVIDIA runtime library setup
-      engine.py          OnnxAsrEngine: load + transcribe with onnx-asr (in the speech helper)
+      engine.py          OnnxAsrEngine: load + transcribe with onnx-asr (in the speech helper); load_engine picks the engine
+      crispasr_engine.py CrispAsrEngine: Cohere Transcribe 2 Nano through CrispASR (GGUF, CPU or CUDA)
+      crispasr_runtime.py CrispASR's CPU library (bundled wheel) and CUDA pack (downloaded with the GPU variant)
       helper.py          SpeechHelper: the speech helper process, where the model and CUDA run
       service.py         AsrService: worker thread owning the engine (the model runs in the helper)
     text/
@@ -296,6 +298,8 @@ class ModelVariant:
     key: str            # "gpu" or "cpu"
     quantization: str | None
     files: tuple[ModelFile, ...]
+    runtime_pack: RuntimePack | None = None   # native libraries downloaded with the files (Nano's CUDA build)
+    size: int           # property: files plus the pack
 
 @dataclass(frozen=True)
 class ModelInfo:
@@ -313,12 +317,16 @@ class ModelInfo:
     variants: tuple[ModelVariant, ...]
     recommended: bool
     attribution: str = ""          # credit line for the About page (CC-BY models)
+    runtime: str = "onnx"          # "onnx" (onnx-asr) or "crispasr" (GGUF through CrispASR)
     def variant(self, key: str) -> ModelVariant    # raises KeyError
     multilingual: bool             # property
+    has_own_cuda: bool             # property: a variant carries its own CUDA libraries (not the ONNX Runtime pack)
 
 CATALOG: tuple[ModelInfo, ...]
     # Parakeet TDT 0.6B v2 (English, default), Parakeet TDT 0.6B v3 (25 European languages),
-    # Whisper Large v3 Turbo (99 languages). "gpu" variants are fp32 (Whisper: fp16), "cpu" variants int8.
+    # Whisper Large v3 Turbo (99 languages), Cohere Transcribe 2 Nano (14 languages, CrispASR).
+    # "gpu" variants are fp32 (Whisper: fp16), "cpu" variants int8; Nano is one q8_0 GGUF in both, and its
+    # "gpu" variant adds CrispASR's CUDA 12.8 build (a pinned 0.8 GB wheel of which eight DLLs are kept).
 def get_model(model_id: str) -> ModelInfo        # raises KeyError
 
 # downloads.py — resumable (HTTP Range), sha256-verified, cancellable, atomic; no huggingface_hub.
@@ -562,7 +570,12 @@ included, really is freed. Parakeet runs through onnx-asr's model classes with a
 subclass that clamps the encoder's reported lengths (onnx-asr issue #138: it
 otherwise crashes on some clip lengths). Whisper output of three words or fewer
 is double-checked with the VAD (it invents "you" on silence), and a loop guard
-cuts repeated sentences.
+cuts repeated sentences. Cohere Transcribe 2 Nano runs in `CrispAsrEngine`
+(CrispASR's Python `Session`, verbatim mode, language detected by the model);
+its results of three words or fewer get the same VAD check. One `crispasr.dll`
+is loaded per process: the first choice, CPU wheel or CUDA pack, stands (see
+`crispasr_runtime.resolve_library`), and the CPU fallback of a CUDA engine
+reuses the CUDA build with its GPU switched off.
 
 If a recognition fails on the GPU (a CUDA error, a driver reset, or the speech
 helper ended), the engine is unloaded, which ends its helper, and the segment is

@@ -105,6 +105,10 @@ class Variant:
     quantization: str | None
     files: tuple[File, ...]
 
+    @property
+    def size(self) -> int:
+        return sum(f.size for f in self.files)
+
 
 @dataclass(frozen=True)
 class Model:
@@ -118,6 +122,7 @@ class Model:
     license_url: str
     variants: tuple[Variant, ...]
     recommended: bool
+    has_own_cuda: bool = False
 
 
 CATALOG = (
@@ -156,6 +161,7 @@ class Gpu:
     cuda_ready: bool = True
     detail: str = "CUDA is ready."
     runtime_download_size: int = 0
+    driver_major: int = 617
 
 
 class FakeModels(QObject):
@@ -751,6 +757,42 @@ def test_device_scan_failures_are_plain_messages(qtbot, bridge, adapters) -> Non
     assert call_and_wait(qtbot, bridge, events, "audio.devices") == {"error": "Windows couldn't list your microphones."}
 
 
+def test_a_model_with_its_own_cuda_libraries_prefers_its_gpu_variant_without_the_onnx_gpu_runtime(
+    qtbot, bridge, services, adapters, monkeypatch
+) -> None:
+    own = Model(
+        "own-cuda",
+        "Own CUDA",
+        "Brings its own CUDA.",
+        ("en", "de"),
+        4,
+        3,
+        "Apache-2.0",
+        "https://example.org/own",
+        (
+            Variant("gpu", "q8_0", (File("m.gguf", 500), File("pack", 800))),
+            Variant("cpu", "q8_0", (File("m.gguf", 500),)),
+        ),
+        False,
+        True,
+    )
+    services.asr.gpu = Gpu(has_nvidia=True, cuda_ready=False, detail="Needs the GPU runtime pack.")
+    monkeypatch.setattr(adapters, "model_catalog", lambda: (*CATALOG, own))
+    events = Events(bridge)
+    data = call_and_wait(qtbot, bridge, events, "models.list")["ok"]
+    by_id = {m["id"]: m for m in data["models"]}
+    assert by_id["fast-en"]["preferred_variant"] == "cpu"  # the ONNX models wait for the GPU runtime pack
+    assert by_id["own-cuda"]["preferred_variant"] == "gpu"
+    assert [v["size"] for v in by_id["own-cuda"]["variants"]] == [1300, 500]
+    for gpu in (
+        Gpu(has_nvidia=False, cuda_ready=False, detail="No NVIDIA graphics card found.", driver_major=0),
+        Gpu(has_nvidia=True, cuda_ready=False, detail="Your NVIDIA driver is too old.", driver_major=536),
+    ):
+        services.asr.gpu = gpu
+        data = call_and_wait(qtbot, bridge, events, "models.list")["ok"]
+        assert {m["id"]: m for m in data["models"]}["own-cuda"]["preferred_variant"] == "cpu"
+
+
 def test_models_list_describes_catalog_hardware_and_choice(qtbot, bridge, services) -> None:
     events = Events(bridge)
     data = call_and_wait(qtbot, bridge, events, "models.list")["ok"]
@@ -1063,7 +1105,7 @@ def test_the_page_writes_sizes_exactly_as_python_does(qtbot, qapp) -> None:
 
     sizes = [0, 1, 1023, 1024, 1280, 1792, 150_000, 99_950 * 1024, 630 * 1024**2 + 512 * 1024, 5 * 1024**4]
     sizes += [gpu.runtime_download_size()]
-    sizes += [sum(f.size for f in variant.files) for info in CATALOG for variant in info.variants]
+    sizes += [variant.size for info in CATALOG for variant in info.variants]
     sizes += [sum(f.size for f in info.files) for info in LLM_CATALOG]
     profile = QWebEngineProfile()
     handler = main_window.WebSchemeHandler(main_window.WebResources.bundled(), profile)

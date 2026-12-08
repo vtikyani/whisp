@@ -46,7 +46,15 @@ Whisper Large v3 Turbo writes "you" or "." for silence, breaths, clicks and hum,
 and its no-speech token never rises above zero, so the usual no-speech check
 can't work. Whisp's segments are already cut by voice activity detection, but a
 short Whisper result is double-checked with the bundled Silero VAD and dropped
-if the audio holds no speech. Parakeet doesn't have the problem.
+if the audio holds no speech. Parakeet doesn't have the problem. Cohere
+Transcribe 2 Nano tends to transcribe noise too (its model card says so), so
+its short results get the same check (``VoiceCheck``).
+
+Other runtimes
+--------------
+This module's ``OnnxAsrEngine`` runs the ONNX models. A model whose catalog entry says
+``runtime="crispasr"`` is loaded by ``crispasr_engine.CrispAsrEngine`` instead; ``load_engine``
+picks, and everything after loading (the helper, the service) sees only the ``AsrEngine`` protocol.
 """
 
 from __future__ import annotations
@@ -70,7 +78,7 @@ from onnx_asr.utils import ModelLoadingError
 
 from whisp.core import hardware
 from whisp.core.asr import gpu
-from whisp.core.asr.catalog import ModelInfo
+from whisp.core.asr.catalog import RUNTIME_CRISPASR, ModelInfo
 from whisp.core.onnx_runtime import ort
 from whisp.core.text.scripts import join_spoken
 from whisp.core.types import FRAME_SAMPLES, SAMPLE_RATE
@@ -177,13 +185,14 @@ EngineFactory = Callable[[EngineSpec], AsrEngine]
 """Loads an engine (blocking; called on the speech recognition thread). Raises ``EngineError``."""
 
 
-def load_engine(spec: EngineSpec) -> OnnxAsrEngine:
+def load_engine(spec: EngineSpec) -> AsrEngine:
     """Load the model described by ``spec`` and warm it up. Blocking. Raises ``EngineError``.
 
     A model that loads on the GPU but fails its first runs there (typically short of graphics
     memory once it really works) is loaded on the CPU instead, like a GPU load failure.
     """
-    engine = OnnxAsrEngine(spec)
+    engine_class = _engine_class(spec)
+    engine = engine_class(spec)
     try:
         engine.warm_up()
     except Exception as exc:
@@ -192,14 +201,47 @@ def load_engine(spec: EngineSpec) -> OnnxAsrEngine:
         if not on_gpu:
             raise _load_error(exc) from exc
         log.exception("Running %s on the GPU failed; loading it on the CPU", spec.model.id)
-        engine = OnnxAsrEngine(replace(spec, use_cuda=False))
-        engine._notice = MSG_GPU_LOAD_FAILED  # this module's own engine: say why it isn't on the GPU
+        engine = engine_class(replace(spec, use_cuda=False))
+        engine.notice = MSG_GPU_LOAD_FAILED  # this package's own engines: say why it isn't on the GPU
         try:
             engine.warm_up()
         except Exception as cpu_exc:
             engine.close()
             raise _load_error(cpu_exc) from cpu_exc
     return engine
+
+
+def _engine_class(spec: EngineSpec) -> Any:
+    """The engine class for the model's runtime. CrispASR is imported only when it's needed."""
+    if spec.model.runtime == RUNTIME_CRISPASR:
+        from whisp.core.asr.crispasr_engine import CrispAsrEngine
+
+        return CrispAsrEngine
+    return OnnxAsrEngine
+
+
+class VoiceCheck:
+    """Silero VAD's verdict on whether audio holds speech. Loads the model on first use; one thread at a time."""
+
+    def __init__(self) -> None:
+        self._vad: SileroVad | None = None
+
+    def has_speech(self, audio: npt.NDArray[np.float32]) -> bool:
+        """At least ``MIN_VOICED_FRAMES`` frames of speech."""
+        if self._vad is None:
+            self._vad = SileroVad()
+        vad = self._vad
+        vad.reset()
+        voiced = 0
+        for start in range(0, audio.size - FRAME_SAMPLES + 1, FRAME_SAMPLES):
+            if vad(audio[start : start + FRAME_SAMPLES]) >= VAD_SPEECH_PROBABILITY:
+                voiced += 1
+                if voiced >= MIN_VOICED_FRAMES:
+                    return True
+        return False
+
+    def close(self) -> None:
+        self._vad = None
 
 
 class OnnxAsrEngine:
@@ -215,7 +257,7 @@ class OnnxAsrEngine:
         self._variant = ""
         self._notice: str | None = None
         self._max_pass = int((WHISPER_MAX_PASS_S if self._is_whisper else PARAKEET_MAX_PASS_S) * SAMPLE_RATE)
-        self._vad: SileroVad | None = None
+        self._voice = VoiceCheck()
         self._load()
 
     # -- AsrEngine ---------------------------------------------------------------------------
@@ -236,6 +278,10 @@ class OnnxAsrEngine:
     def notice(self) -> str | None:
         return self._notice
 
+    @notice.setter
+    def notice(self, value: str | None) -> None:
+        self._notice = value
+
     def transcribe(self, samples: np.ndarray, language: str) -> tuple[str, str | None]:
         model = self._model
         if model is None:
@@ -255,31 +301,17 @@ class OnnxAsrEngine:
         text = join_spoken(texts)
         if not any(ch.isalnum() for ch in text):
             text = ""  # punctuation alone isn't something anyone said
-        elif self._is_whisper and len(text.split()) <= WHISPER_CHECK_MAX_WORDS and not self._has_speech(audio):
+        elif self._is_whisper and len(text.split()) <= WHISPER_CHECK_MAX_WORDS and not self._voice.has_speech(audio):
             log.info("Dropped a %d-word Whisper result: the audio has no speech in it", len(text.split()))
             text = ""
         return text, self._result_language(language, detected)
 
     def close(self) -> None:
         model, self._model = self._model, None
-        self._vad = None
+        self._voice.close()
         if model is not None:
             del model
             gc.collect()  # ONNX Runtime frees a session's memory (including VRAM) when it's destroyed
-
-    def _has_speech(self, audio: npt.NDArray[np.float32]) -> bool:
-        """Silero VAD's verdict: at least ``MIN_VOICED_FRAMES`` frames of speech."""
-        if self._vad is None:
-            self._vad = SileroVad()
-        vad = self._vad
-        vad.reset()
-        voiced = 0
-        for start in range(0, audio.size - FRAME_SAMPLES + 1, FRAME_SAMPLES):
-            if vad(audio[start : start + FRAME_SAMPLES]) >= VAD_SPEECH_PROBABILITY:
-                voiced += 1
-                if voiced >= MIN_VOICED_FRAMES:
-                    return True
-        return False
 
     # -- loading -------------------------------------------------------------------------------
 

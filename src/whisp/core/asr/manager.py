@@ -17,6 +17,11 @@ Each download runs on its own short-lived daemon thread and reports through
 discards its partial files; a download interrupted by quitting Whisp or a
 network failure keeps them, and the next attempt resumes.
 
+A variant may also need a runtime pack, native libraries downloaded after its files (CrispASR's CUDA build for
+Cohere Transcribe 2 Nano, ``catalog.ModelVariant.runtime_pack``). The pack is part of the download's byte count,
+is installed under ``runtime_dir`` (``pack_dir`` below), and a variant that needs one isn't installed without
+it. Deleting the model deletes its packs.
+
 The speech engine marks the model it loads with ``retain`` and ``release``.
 ``delete`` refuses to remove a model that is in use, and ``retain`` refuses a
 model that is being deleted, so the two can never race.
@@ -39,6 +44,7 @@ from typing import Any
 import httpx
 from PySide6.QtCore import QObject, Signal
 
+from whisp.core.asr import crispasr_runtime
 from whisp.core.asr.catalog import CATALOG, ModelInfo, ModelVariant
 from whisp.core.asr.downloads import (
     HF_BASE_URL,
@@ -99,10 +105,12 @@ class ModelManager(QObject):
         catalog: Sequence[ModelInfo] = CATALOG,
         base_url: str = HF_BASE_URL,
         client_factory: Callable[[], httpx.Client] = make_client,
+        pack_dir: Callable[[crispasr_runtime.RuntimePack], Path] = crispasr_runtime.pack_dir,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._models_dir = Path(models_dir)
+        self._pack_dir = pack_dir
         self._catalog = {info.id: info for info in catalog}
         self._base_url = base_url
         self._client_factory = client_factory
@@ -231,6 +239,9 @@ class ModelManager(QObject):
                 (folder / variant.key / MANIFEST_NAME).unlink(missing_ok=True)
             if folder.exists():
                 _rmtree(folder)
+            for variant in info.variants:
+                if variant.runtime_pack is not None:
+                    crispasr_runtime.remove_pack(variant.runtime_pack, self._pack_dir(variant.runtime_pack))
             log.info("Deleted speech model %s", model_id)
         finally:
             with self._lock:
@@ -292,6 +303,11 @@ class ModelManager(QObject):
         if manifest != _manifest_for(info, spec):
             self._warn_once(f"{info.id} ({spec.key}) on disk is a different version; it needs downloading again")
             return False
+        if spec.runtime_pack is not None and not crispasr_runtime.pack_installed(
+            spec.runtime_pack, self._pack_dir(spec.runtime_pack)
+        ):
+            self._warn_once(f"{info.id} ({spec.key}): its runtime libraries ({spec.runtime_pack.folder}) are missing")
+            return False
         for item in spec.files:
             try:
                 if (folder / item.path).stat().st_size != item.size:
@@ -326,10 +342,20 @@ class ModelManager(QObject):
             ]
             with self._client_factory() as client:
 
-                def report(done: int, total: int) -> None:
-                    self._on_progress(job, done, total)
+                def report(done: int, _total: int) -> None:
+                    self._on_progress(job, done, spec.size)  # the pack, if any, counts too
 
                 download_files(items, progress=report, cancel=job.cancel, client=client)
+                pack = spec.runtime_pack
+                if pack is not None:
+                    files_size = sum(f.size for f in spec.files)
+
+                    def report_pack(done: int, _total: int) -> None:
+                        self._on_progress(job, files_size + done, spec.size)
+
+                    crispasr_runtime.install_pack(
+                        pack, report_pack, job.cancel, directory=self._pack_dir(pack), client=client
+                    )
             _write_manifest(folder / MANIFEST_NAME, _manifest_for(info, spec))
             with self._lock:
                 self._warned = {problem for problem in self._warned if not problem.startswith(f"{info.id} ")}
@@ -338,6 +364,10 @@ class ModelManager(QObject):
             if job.discard:
                 log.info("Download of %s (%s) cancelled; removing its partial files", info.id, spec.key)
                 self._discard(folder)
+                if spec.runtime_pack is not None:
+                    # The pack's half-downloaded wheel is hundreds of MB; an installed pack stays (it is whole).
+                    pack_folder = self._pack_dir(spec.runtime_pack)
+                    shutil.rmtree(pack_folder.with_name(pack_folder.name + ".partial"), ignore_errors=True)
             else:
                 log.info("Download of %s (%s) stopped; it will resume next time", info.id, spec.key)
         except DownloadError as exc:

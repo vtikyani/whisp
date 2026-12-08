@@ -74,6 +74,18 @@ wheels = [
 ]
 
 [[package]]
+name = "crispasr"
+version = "0.8.57"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cf/bb/972d2cb1f5d52640b291e8b53faa1c91307984f90fbb20dd9e4c3f83c477/crispasr-0.8.57.tar.gz", hash = "sha256:535866e32cf1960d0cb504a4ecb24048810d190fb970e78eb02b3a0270840408", size = 73683 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/02/c9/a2093e05e6c5f7cd0c90d98450fac2cae0e8ab6faf3bbd2195cdf170c771/crispasr-0.8.57-py3-none-win_amd64.whl", hash = "sha256:f573947be59a86e86563d68a61bc0feb920abf9cc7c47e33a689256bfbb71776", size = 16130314 },
+]
+
+[[package]]
 name = "flatbuffers"
 version = "25.12.19"
 source = { registry = "https://pypi.org/simple" }
@@ -539,6 +551,7 @@ wheels = [
 name = "whisp"
 source = { editable = "." }
 dependencies = [
+    { name = "crispasr", marker = "sys_platform == 'win32'" },
     { name = "httpx", marker = "sys_platform == 'win32'" },
     { name = "numpy", marker = "sys_platform == 'win32'" },
     { name = "onnx-asr", marker = "sys_platform == 'win32'" },
@@ -572,6 +585,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "crispasr", specifier = "==0.8.57" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "nvidia-cublas", marker = "extra == 'cuda'", specifier = "==13.8.0.4" },

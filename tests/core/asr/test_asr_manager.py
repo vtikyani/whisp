@@ -261,3 +261,93 @@ def test_the_real_catalog_is_the_default(tmp_path: Path) -> None:
     manager = ModelManager(tmp_path)
     assert manager.model_info("parakeet-tdt-0.6b-v2").repo_id == "istupakov/parakeet-tdt-0.6b-v2-onnx"
     assert not manager.is_installed("parakeet-tdt-0.6b-v2", "gpu")
+
+
+# -- a variant with a runtime pack (Cohere Transcribe 2 Nano's GPU variant) -------------------------------------
+
+
+@pytest.fixture
+def with_pack(file_server, tiny: ModelInfo, tmp_path: Path):
+    """``tiny`` with a pack on its gpu variant, served locally. Returns (model, pack, manager, pack folder)."""
+    from dataclasses import replace
+
+    from helpers.fake_pack import make_pack
+    from whisp.core.asr import crispasr_runtime
+
+    pack = make_pack(file_server, {"ggml-cuda.dll": payload(40_000, 7), "crispasr.dll": payload(8_000, 8)})
+    gpu, cpu = tiny.variants
+    model = replace(tiny, variants=(replace(gpu, runtime_pack=pack), cpu))
+    folder = tmp_path / "packs" / pack.folder
+    manager = ModelManager(
+        tmp_path / "models", catalog=(model,), base_url=file_server.base_url, pack_dir=lambda _pack: folder
+    )
+    assert crispasr_runtime.pack_installed(pack, folder) is False
+    return model, pack, manager, folder
+
+
+def test_a_variant_with_a_pack_downloads_it_after_its_files_and_counts_its_bytes(qtbot: QtBot, with_pack) -> None:
+    from whisp.core.asr import crispasr_runtime
+
+    model, pack, manager, folder = with_pack
+    gpu = model.variant("gpu")
+    assert gpu.size == sum(f.size for f in gpu.files) + pack.size
+    progress: list[tuple[int, int]] = []
+    manager.progress.connect(lambda _id, done, total: progress.append((done, total)))
+
+    install(qtbot, manager, "gpu")
+
+    assert manager.is_installed("tiny", "gpu")
+    assert crispasr_runtime.pack_installed(pack, folder)
+    assert progress[-1] == (gpu.size, gpu.size)
+    assert {total for _, total in progress} == {gpu.size}
+    assert [done for done, _ in progress] == sorted(done for done, _ in progress)
+
+
+def test_without_its_pack_a_variant_is_not_installed(qtbot: QtBot, with_pack) -> None:
+    _model, _pack, manager, folder = with_pack
+    install(qtbot, manager, "gpu")
+    assert manager.is_installed("tiny", "gpu")
+    for dll in folder.glob("*.dll"):
+        dll.unlink()
+    assert not manager.is_installed("tiny", "gpu")
+    assert manager.installed_variants("tiny") == []
+
+
+def test_the_cpu_variant_needs_no_pack(qtbot: QtBot, with_pack) -> None:
+    _model, _pack, manager, folder = with_pack
+    install(qtbot, manager, "cpu")
+    assert manager.is_installed("tiny", "cpu") and not folder.exists()
+
+
+def test_a_failed_pack_download_leaves_the_variant_not_installed(qtbot: QtBot, with_pack, file_server) -> None:
+    _model, pack, manager, _folder = with_pack
+    failures: list[tuple[str, str]] = []
+    manager.download_failed.connect(lambda model_id, message: failures.append((model_id, message)))
+    file_server.fail[pack.wheel.url.removeprefix(file_server.base_url)] = [404]
+
+    manager.download("tiny", "gpu")
+    qtbot.waitUntil(lambda: not manager.is_downloading("tiny"), timeout=WAIT_MS)
+
+    assert failures and failures[0][0] == "tiny"
+    assert not manager.is_installed("tiny", "gpu")
+
+
+def test_deleting_the_model_deletes_its_pack(qtbot: QtBot, with_pack) -> None:
+    _model, _pack, manager, folder = with_pack
+    install(qtbot, manager, "gpu")
+    assert folder.exists()
+    manager.delete("tiny")
+    assert not folder.exists() and not (manager.models_dir / "tiny").exists()
+
+
+def test_cancelling_a_download_removes_the_packs_half_downloaded_wheel(qtbot: QtBot, with_pack, file_server) -> None:
+    _model, pack, manager, folder = with_pack
+    file_server.chunk_delay = 0.05
+    wheel_path = pack.wheel.url.removeprefix(file_server.base_url)
+    manager.download("tiny", "gpu")
+    partial = folder.with_name(folder.name + ".partial")
+    qtbot.waitUntil(lambda: bool(list(partial.rglob("*.part"))) or not manager.is_downloading("tiny"), timeout=WAIT_MS)
+    manager.cancel("tiny")
+    qtbot.waitUntil(lambda: not manager.is_downloading("tiny"), timeout=WAIT_MS)
+    assert not partial.exists() and not folder.exists()
+    assert wheel_path in file_server.files
